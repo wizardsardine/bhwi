@@ -22,6 +22,7 @@ pub mod ledger;
 #[cfg(any(feature = "trezor", feature = "keepkey"))]
 pub mod passphrase;
 pub mod policy;
+pub mod psbt;
 #[cfg(feature = "specter")]
 pub mod specter;
 #[cfg(feature = "trezor")]
