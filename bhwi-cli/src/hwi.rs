@@ -6,11 +6,11 @@
 //! `--stdinpass` prompts for the password on the controlling terminal when available,
 //! falling back to a stderr prompt and stdin input if terminal password reading fails.
 
-use bhwi::bitcoin::psbt::Psbt;
 #[cfg(feature = "keepkey")]
 use bhwi::keepkey::{DEFAULT_KEEPKEY_EMULATOR, KEEPKEY_LOCKED};
 #[cfg(any(feature = "trezor", feature = "keepkey"))]
 use bhwi::passphrase::HostPassphrase;
+use bhwi::psbt::VersionedPsbt;
 use bhwi_async::display_address::{
     DisplayAddressError, multisig_display_address_from_descriptor,
     singlesig_display_address_from_descriptor,
@@ -1941,7 +1941,7 @@ async fn sign_tx(selector: HwiSelector, psbt: String) -> HwiResponse {
 
     // Upstream parses the PSBT only once a client exists, then reports an
     // invalid transaction rather than a generic bad argument.
-    let parsed = match Psbt::from_str(psbt.trim()) {
+    let psbt_to_sign = match VersionedPsbt::from_str(psbt.trim()) {
         Ok(psbt) => psbt,
         Err(err) => {
             return HwiResponse::Error(HwiError::new(HwiErrorCode::InvalidTx, err.to_string()));
@@ -1949,7 +1949,7 @@ async fn sign_tx(selector: HwiSelector, psbt: String) -> HwiResponse {
     };
 
     let device_type = device.device_type();
-    match sign_psbt(&mut device, parsed.into(), network).await {
+    match sign_psbt(&mut device, psbt_to_sign, network).await {
         Ok(SignedPsbt { psbt, signed }) => HwiResponse::SignTx(HwiSignTxResponse {
             psbt: psbt.to_string(),
             signed,
@@ -1971,6 +1971,9 @@ async fn sign_tx(selector: HwiSelector, psbt: String) -> HwiResponse {
         )),
         Err(SignError::Device(err)) => {
             HwiResponse::Error(classify_device_error_for(device_type, &err))
+        }
+        Err(SignError::Psbt(err)) => {
+            HwiResponse::Error(HwiError::new(HwiErrorCode::DeviceFailure, err.to_string()))
         }
         Err(err) => HwiResponse::Error(classify_device_error_for(device_type, &err)),
     }
