@@ -193,7 +193,7 @@ fn build_psbt(
         lock_time: LockTime::ZERO,
         input: vec![TxIn {
             previous_output: OutPoint::null(),
-            script_sig: ScriptBuf::new(),
+            script_sig: ScriptBuf::from_bytes(vec![0x01, 0x01]),
             sequence: Sequence::MAX,
             witness: Witness::new(),
         }],
