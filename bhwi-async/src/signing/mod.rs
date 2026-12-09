@@ -2,7 +2,8 @@
 #[cfg(feature = "ledger")]
 pub mod ledger;
 
-use bhwi::bitcoin::{Network, psbt::Psbt, secp256k1::ecdsa::Signature};
+use bhwi::bitcoin::{Network, secp256k1::ecdsa::Signature};
+use bhwi::psbt::{VersionedPsbt, VersionedPsbtError};
 
 use crate::{
     DeviceContext, HWIDeviceError,
@@ -29,12 +30,16 @@ pub enum SignError {
     /// The device operation failed.
     #[error(transparent)]
     Device(#[from] HWIDeviceError),
+
+    /// The device's PSBT could not be written back in the request's version.
+    #[error(transparent)]
+    Psbt(#[from] VersionedPsbtError),
 }
 
 /// A PSBT returned by the device.
 pub struct SignedPsbt {
-    /// The PSBT with any signatures the device added.
-    pub psbt: Psbt,
+    /// The PSBT with any signatures the device added, in the request's version.
+    pub psbt: VersionedPsbt,
     /// Whether the device changed the PSBT.
     pub signed: bool,
 }
@@ -42,22 +47,29 @@ pub struct SignedPsbt {
 /// Signs under a caller-built policy rather than deriving one from the PSBT.
 pub async fn sign_psbt_with_context(
     device: &mut Device,
-    psbt: Psbt,
+    psbt: VersionedPsbt,
     context: DeviceContext,
 ) -> Result<SignedPsbt, SignError> {
+    let psbt_v0 = psbt.as_psbt_v0().clone();
+    let original = psbt_v0.serialize();
+
     #[cfg(feature = "ledger")]
-    let psbt = {
-        let mut psbt = psbt;
-        if let DeviceContext::Ledger { wallet_policy, .. } = &context {
-            strip_for_legacy_policy(&mut psbt, wallet_policy);
-        }
-        psbt
-    };
-    let original = psbt.serialize();
-    let signed_psbt = device.device().sign_tx(psbt, Some(context)).await?;
+    if let DeviceContext::Ledger { wallet_policy, .. } = &context {
+        let mut signing_psbt = psbt_v0.clone();
+        strip_for_legacy_policy(&mut signing_psbt, wallet_policy);
+        let result = device.device().sign_tx(signing_psbt, Some(context)).await?;
+        let mut signed_psbt = psbt_v0;
+        merge_psbt_signatures(&mut signed_psbt, result);
+        return Ok(SignedPsbt {
+            signed: signed_psbt.serialize() != original,
+            psbt: psbt.restore_version(signed_psbt)?,
+        });
+    }
+
+    let signed_psbt = device.device().sign_tx(psbt_v0, Some(context)).await?;
     Ok(SignedPsbt {
         signed: signed_psbt.serialize() != original,
-        psbt: signed_psbt,
+        psbt: psbt.restore_version(signed_psbt)?,
     })
 }
 
@@ -65,24 +77,25 @@ pub async fn sign_psbt_with_context(
 /// `sign_tx` round per policy.
 pub async fn sign_psbt(
     device: &mut Device,
-    psbt: Psbt,
+    psbt: VersionedPsbt,
     network: Network,
 ) -> Result<SignedPsbt, SignError> {
     #[cfg(not(feature = "ledger"))]
     let _ = network;
 
-    let original = psbt.serialize();
+    let psbt_v0 = psbt.as_psbt_v0().clone();
+    let original = psbt_v0.serialize();
 
     #[cfg(feature = "ledger")]
     if device.device_type() == DeviceType::Ledger {
-        let contexts = ledger_signing_contexts(device, &psbt, network).await?;
+        let contexts = ledger_signing_contexts(device, &psbt_v0, network).await?;
         if contexts.is_empty() {
             return Ok(SignedPsbt {
                 psbt,
                 signed: false,
             });
         }
-        let mut signed_psbt = psbt;
+        let mut signed_psbt = psbt_v0;
         for signing in contexts {
             let mut signing_psbt = signed_psbt.clone();
             if signing.address_type == LedgerAddressType::Legacy {
@@ -96,14 +109,14 @@ pub async fn sign_psbt(
         }
         return Ok(SignedPsbt {
             signed: signed_psbt.serialize() != original,
-            psbt: signed_psbt,
+            psbt: psbt.restore_version(signed_psbt)?,
         });
     }
 
-    let signed_psbt = device.device().sign_tx(psbt, None).await?;
+    let signed_psbt = device.device().sign_tx(psbt_v0, None).await?;
     Ok(SignedPsbt {
         signed: signed_psbt.serialize() != original,
-        psbt: signed_psbt,
+        psbt: psbt.restore_version(signed_psbt)?,
     })
 }
 

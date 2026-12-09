@@ -1949,7 +1949,7 @@ async fn sign_tx(selector: HwiSelector, psbt: String) -> HwiResponse {
     };
 
     let device_type = device.device_type();
-    match sign_psbt(&mut device, parsed, network).await {
+    match sign_psbt(&mut device, parsed.into(), network).await {
         Ok(SignedPsbt { psbt, signed }) => HwiResponse::SignTx(HwiSignTxResponse {
             psbt: psbt.to_string(),
             signed,

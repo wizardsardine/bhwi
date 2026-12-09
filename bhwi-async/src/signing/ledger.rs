@@ -904,8 +904,13 @@ mod tests {
         transaction::Version as TxVersion,
     };
 
+    use futures::executor::block_on;
+
     use super::*;
+    use crate::DeviceContext;
+    use crate::device::{Device, DeviceType, tests::Wallet};
     use crate::display_address::multisig_display_address_from_descriptor;
+    use crate::signing::sign_psbt_with_context;
 
     #[test]
     fn ledger_signing_plans_cover_all_default_wallets() {
@@ -1113,33 +1118,38 @@ mod tests {
         }
     }
 
+    fn registered_psbt(address_type: LedgerAddressType) -> (Psbt, Fingerprint, LedgerWalletPolicy) {
+        let (mut psbt, fingerprint) = sample_multisig_psbt(address_type, true);
+        let previous = Transaction {
+            version: TxVersion::TWO,
+            lock_time: LockTime::ZERO,
+            input: Vec::new(),
+            output: vec![psbt.inputs[0].witness_utxo.clone().unwrap()],
+        };
+        psbt.unsigned_tx.input[0].previous_output = OutPoint::new(previous.compute_txid(), 0);
+        psbt.inputs[0].non_witness_utxo = Some(previous);
+        let LedgerSigningPlan::Registered { policy, .. } =
+            ledger_signing_plans(&psbt, fingerprint, Network::Testnet)
+                .unwrap()
+                .remove(0)
+        else {
+            panic!("registered policy");
+        };
+        let policy = LedgerWalletPolicy::new(
+            String::new(),
+            Version::V2,
+            WalletPolicy::from_str(&policy).unwrap(),
+        );
+        (psbt, fingerprint, policy)
+    }
+
     #[test]
     fn a_registered_policy_keeps_witness_utxos_unless_it_is_legacy() {
         for (address_type, keeps) in [
             (LedgerAddressType::ShWit, true),
             (LedgerAddressType::Legacy, false),
         ] {
-            let (mut psbt, fingerprint) = sample_multisig_psbt(address_type, true);
-            let previous = Transaction {
-                version: TxVersion::TWO,
-                lock_time: LockTime::ZERO,
-                input: Vec::new(),
-                output: vec![psbt.inputs[0].witness_utxo.clone().unwrap()],
-            };
-            psbt.unsigned_tx.input[0].previous_output = OutPoint::new(previous.compute_txid(), 0);
-            psbt.inputs[0].non_witness_utxo = Some(previous);
-            let LedgerSigningPlan::Registered { policy, .. } =
-                ledger_signing_plans(&psbt, fingerprint, Network::Testnet)
-                    .unwrap()
-                    .remove(0)
-            else {
-                panic!("registered policy");
-            };
-            let policy = LedgerWalletPolicy::new(
-                String::new(),
-                Version::V2,
-                WalletPolicy::from_str(&policy).unwrap(),
-            );
+            let (mut psbt, _, policy) = registered_psbt(address_type);
 
             strip_for_legacy_policy(&mut psbt, &policy);
 
@@ -1149,6 +1159,31 @@ mod tests {
                 "{address_type:?}"
             );
         }
+    }
+
+    #[test]
+    fn registered_legacy_signing_returns_the_callers_witness_utxo() {
+        let (psbt, fingerprint, wallet_policy) = registered_psbt(LedgerAddressType::Legacy);
+        let wallet = Wallet {
+            fingerprint,
+            refuses_unlock: false,
+            pin_locked: None,
+        };
+        let mut device = Device::new("ledger", DeviceType::Ledger, "", "", Box::new(wallet), true);
+        let context = DeviceContext::Ledger {
+            wallet_policy,
+            wallet_hmac: None,
+        };
+
+        let signed = block_on(sign_psbt_with_context(
+            &mut device,
+            psbt.clone().into(),
+            context,
+        ))
+        .unwrap();
+
+        assert!(!signed.signed);
+        assert_eq!(signed.psbt.as_psbt_v0(), &psbt);
     }
 
     #[test]

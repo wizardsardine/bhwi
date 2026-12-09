@@ -955,7 +955,7 @@ impl Device {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use bhwi::bitcoin::{
         bip32::{DerivationPath, Xpub},
         psbt::Psbt,
@@ -970,11 +970,11 @@ mod tests {
     };
 
     /// Answers only what `select` asks: unlock, the master fingerprint and, when
-    /// `pin_locked` is set, the PIN state.
-    struct Wallet {
-        fingerprint: Fingerprint,
-        refuses_unlock: bool,
-        pin_locked: Option<Rc<std::cell::Cell<bool>>>,
+    /// `pin_locked` is set, the PIN state. Hands every PSBT back unsigned.
+    pub(crate) struct Wallet {
+        pub(crate) fingerprint: Fingerprint,
+        pub(crate) refuses_unlock: bool,
+        pub(crate) pin_locked: Option<Rc<std::cell::Cell<bool>>>,
     }
 
     #[async_trait(?Send)]
@@ -1064,10 +1064,10 @@ mod tests {
         }
         async fn sign_tx(
             &mut self,
-            _: Psbt,
+            psbt: Psbt,
             _: Option<DeviceContext>,
         ) -> Result<Psbt, HWIDeviceError> {
-            unimplemented!()
+            Ok(psbt)
         }
     }
 

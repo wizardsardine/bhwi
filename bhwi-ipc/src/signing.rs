@@ -32,8 +32,8 @@ impl SigningServer {
             session
                 .exchange(async move |device| {
                     match context {
-                        Some(context) => sign_psbt_with_context(device, psbt, context).await,
-                        None => sign_psbt(device, psbt, network).await,
+                        Some(context) => sign_psbt_with_context(device, psbt.into(), context).await,
+                        None => sign_psbt(device, psbt.into(), network).await,
                     }
                     .map_err(sign_error)
                 })
