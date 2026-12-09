@@ -1,11 +1,10 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use bhwi_async::DeviceContext;
 #[cfg(feature = "ledger")]
 use bhwi_async::signing::ledger::LedgerSigningError;
 use bhwi_async::signing::{SignError, SignedPsbt, sign_psbt, sign_psbt_with_context};
-use bitcoin::psbt::Psbt;
+use bhwi_async::{DeviceContext, VersionedPsbt};
 use tokio::task::{AbortHandle, JoinHandle};
 
 use crate::bhwi_capnp::signing;
@@ -25,15 +24,19 @@ pub struct SigningServer {
 
 impl SigningServer {
     /// Starts signing `psbt` on the session's device in a local task.
-    pub fn spawn(session: Rc<Session>, psbt: Psbt, context: Option<DeviceContext>) -> Self {
+    pub fn spawn(
+        session: Rc<Session>,
+        psbt: VersionedPsbt,
+        context: Option<DeviceContext>,
+    ) -> Self {
         let held = Rc::downgrade(&session);
         let network = session.network;
         let task = tokio::task::spawn_local(async move {
             session
                 .exchange(async move |device| {
                     match context {
-                        Some(context) => sign_psbt_with_context(device, psbt.into(), context).await,
-                        None => sign_psbt(device, psbt.into(), network).await,
+                        Some(context) => sign_psbt_with_context(device, psbt, context).await,
+                        None => sign_psbt(device, psbt, network).await,
                     }
                     .map_err(sign_error)
                 })
@@ -132,6 +135,7 @@ fn sign_error(err: SignError) -> Failure {
 mod tests {
     use bhwi_async::device::DeviceType;
     use bitcoin::absolute::LockTime;
+    use bitcoin::psbt::Psbt;
     use bitcoin::transaction::{Transaction, Version};
 
     use super::*;
@@ -152,7 +156,7 @@ mod tests {
                     output: Vec::new(),
                 })
                 .unwrap();
-                let signing = SigningServer::spawn(session, psbt, None);
+                let signing = SigningServer::spawn(session, psbt.into(), None);
                 let outcome = signing.take_task().unwrap().await;
                 assert!(matches!(outcome, Ok(Err(_))));
 
