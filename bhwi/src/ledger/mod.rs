@@ -356,17 +356,30 @@ fn from_vendor(command: ledger_bitcoin_client::apdu::APDUCommand) -> ApduCommand
     }
 }
 
+fn prepared_request(
+    mut request: protocol::Request,
+) -> (ApduCommand, Option<ClientCommandInterpreter>) {
+    let command = from_vendor(request.command().clone());
+    (command, request.interpreter_mut().map(std::mem::take))
+}
+
 fn parse_app_info(data: &[u8]) -> Result<GetAppInfoResponse, String> {
     let (app_name, version, flags) =
         protocol::parse_version(data).map_err(|error| match error {
-            protocol::ResponseError::Decode { field, source } => {
+            protocol::ResponseError::Decode { field, source, .. } => {
                 let field = if field == "name" { "app name" } else { field };
                 format!("failed to parse {field}: {source}")
             }
-            _ => format!(
+            protocol::ResponseError::Truncated {
+                field: "format", ..
+            }
+            | protocol::ResponseError::InvalidFormat {
+                field: "format", ..
+            } => format!(
                 "invalid version response header: expected 0x01, got {:02x}",
                 data.first().copied().unwrap_or(0)
             ),
+            error => error.to_string(),
         })?;
     Ok(GetAppInfoResponse {
         app_name,
@@ -375,7 +388,7 @@ fn parse_app_info(data: &[u8]) -> Result<GetAppInfoResponse, String> {
     })
 }
 
-fn store_error(error: InterpreterError) -> LedgerError {
+fn store_error(error: InterpreterError, command: Option<u8>) -> LedgerError {
     LedgerError::Store(match error {
         InterpreterError::EmptyInput => StoreError::EmptyInput,
         InterpreterError::UnknownCommand(command) => StoreError::UnknownCommand(command),
@@ -384,12 +397,25 @@ fn store_error(error: InterpreterError) -> LedgerError {
         InterpreterError::UnknownHash => StoreError::UnknownHash,
         InterpreterError::UnknownMerkleRoot => StoreError::UnknownMerkleRoot,
         InterpreterError::UnexpectedQueue => StoreError::UnexpectedQueue,
+        _ => command.map_or(StoreError::EmptyInput, StoreError::UnsupportedRequest),
     })
 }
 
+fn continue_interrupted(
+    store: &mut ClientCommandInterpreter,
+    data: Vec<u8>,
+) -> Result<ApduCommand, LedgerError> {
+    let command = data.first().copied();
+    let response = store
+        .execute(data)
+        .map_err(|error| store_error(error, command))?;
+    Ok(from_vendor(vendor_command::continue_interrupted(response)))
+}
+
 fn apply_vendor_signature(psbt: &mut Psbt, yielded: &[u8]) -> Result<(), LedgerError> {
-    let (index, object) = protocol::parse_sign_psbt_yielded(yielded)
-        .map_err(|_| LedgerError::InvalidPsbt("invalid partial signature yield".into()))?;
+    let (index, object) = protocol::parse_sign_psbt_yielded(yielded).map_err(|error| {
+        LedgerError::InvalidPsbt(format!("invalid partial signature yield: {error}"))
+    })?;
     // Bounds-check even objects whose signatures this consumer does not insert.
     if index >= psbt.inputs.len() {
         return Err(LedgerError::InvalidPsbt(format!(
@@ -398,7 +424,11 @@ fn apply_vendor_signature(psbt: &mut Psbt, yielded: &[u8]) -> Result<(), LedgerE
     }
     if let protocol::SignPsbtYieldedObject::Partial(signature) = object {
         ledger_bitcoin_client::psbt::apply_partial_signature(psbt, index, signature).map_err(
-            |error| LedgerError::InvalidPsbt(format!("invalid input index {}", error.input_index)),
+            |error| {
+                LedgerError::InvalidPsbt(format!(
+                    "could not apply signature for input {index}: {error}"
+                ))
+            },
         )?;
     }
     Ok(())
@@ -415,7 +445,7 @@ fn verify_address(
         Ok(address) => address,
         Err(_) => return Err(LedgerError::unexpected_result(data, context)),
     };
-    if let Err(error) = protocol::check_address(policy, change, address_index, &address) {
+    if let Err(error) = policy.check_address(change, address_index, &address) {
         return Err(LedgerError::unexpected_result(
             data,
             format!("{context}: {error}"),
@@ -450,8 +480,7 @@ where
             ),
             LedgerCommand::OpenApp(network) => (command::open_app(*network), None),
             LedgerCommand::SignMessage { message, path } => {
-                let (command, store) = protocol::prepare_sign_message(message, path);
-                (from_vendor(command), Some(store))
+                prepared_request(protocol::prepare_sign_message(message, path))
             }
             LedgerCommand::GetWalletAddress { address } => match address {
                 LedgerDisplayAddress::ByPath { path, display } => {
@@ -497,11 +526,10 @@ where
             }
             LedgerCommand::SignPsbt { psbt, policy, hmac } => {
                 let policy = policy.to_vendor().map_err(LedgerError::from)?;
-                let (command, store) = protocol::prepare_sign_psbt(psbt, &policy, hmac.as_ref())
-                    .map_err(|error| {
-                        LedgerError::InvalidPsbt(format!("could not prepare PSBT: {error:?}"))
-                    })?;
-                (from_vendor(command), Some(store))
+                let maps = ledger_bitcoin_client::psbt::get_v2_maps(psbt).map_err(|error| {
+                    LedgerError::InvalidPsbt(format!("could not prepare PSBT: {error}"))
+                })?;
+                prepared_request(protocol::prepare_sign_psbt(&maps, &policy, hmac.as_ref()))
             }
         };
         self.state = State::Running {
@@ -598,10 +626,7 @@ where
                 if is_cancel(res.status_word) {
                     return Err(LedgerError::UserCancelled(res.status_word).into());
                 } else if res.status_word == StatusWord::InterruptedExecution {
-                    let transmit = store.execute(res.data).map_err(store_error)?;
-                    let cmd = Self::Transmit::from(from_vendor(
-                        vendor_command::continue_interrupted(transmit),
-                    ));
+                    let cmd = Self::Transmit::from(continue_interrupted(&mut store, res.data)?);
                     self.state = State::GetWalletAddress(GetWalletAddressStep::WalletAddress {
                         store,
                         policy,
@@ -631,15 +656,14 @@ where
                     return Err(LedgerError::UserCancelled(res.status_word).into());
                 }
                 if res.status_word == StatusWord::InterruptedExecution {
-                    let transmit = store.execute(res.data).map_err(store_error)?;
+                    let transmit =
+                        Self::Transmit::from(continue_interrupted(&mut store, res.data)?);
                     self.state = State::ValidateRegistration {
                         hmac,
                         policy,
                         store,
                     };
-                    return Ok(Some(Self::Transmit::from(from_vendor(
-                        vendor_command::continue_interrupted(transmit),
-                    ))));
+                    return Ok(Some(transmit));
                 }
                 if res.status_word != StatusWord::OK {
                     return Err(LedgerError::Status(
@@ -664,10 +688,7 @@ where
             } => {
                 if res.status_word == StatusWord::InterruptedExecution {
                     if let Some(ref mut s) = store {
-                        let transmit = s.execute(res.data).map_err(store_error)?;
-                        let cmd = Self::Transmit::from(from_vendor(
-                            vendor_command::continue_interrupted(transmit),
-                        ));
+                        let cmd = Self::Transmit::from(continue_interrupted(s, res.data)?);
                         self.state = State::Running {
                             store,
                             command,
@@ -795,10 +816,10 @@ where
                             );
                         }
                         let (_, hmac) =
-                            protocol::parse_wallet_registration(&res.data).map_err(|_| {
+                            protocol::parse_wallet_registration(&res.data).map_err(|error| {
                                 LedgerError::unexpected_result(
                                     res.data,
-                                    "register wallet: response too short",
+                                    format!("register wallet: {error}"),
                                 )
                             })?;
                         let policy = wallet

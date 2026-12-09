@@ -2,6 +2,9 @@
 
 The `bhwi` core interpreter is gated behind the `ledger` cargo feature (enabled
 by default).
+It uses `ledger_bitcoin_client` for transport-free protocol helpers. BHWI still
+drives the exchange and leaves device I/O to the caller. It independently checks
+policy addresses and returns a registration HMAC only after that check passes.
 
 ## Simulating Ledger Devices
 

@@ -56,27 +56,23 @@ impl LedgerWalletPolicy {
         &self,
     ) -> Result<ledger_bitcoin_client::wallet::WalletPolicy, WalletError> {
         use ledger_bitcoin_client::wallet::{Version as VendorVersion, WalletPubKey};
-        let (template, keys) = crate::policy::extract_parts(&self.policy)?;
-        let keys = keys
-            .iter()
-            .map(|key| {
-                let (fingerprint, path, inner) =
-                    crate::policy::xpub_origin(key).ok_or(WalletError::InvalidPolicy)?;
-                Ok(WalletPubKey {
-                    inner,
-                    source: fingerprint.zip(path),
-                    // Multipath suffixes belong to the extracted template, not KEY_INFO.
-                    multipath: None,
-                })
-            })
-            .collect::<Result<Vec<_>, WalletError>>()?;
+        let keys = self.policy.key_info();
+        if keys.is_empty() {
+            return Err(WalletPolicyError::KeyInfoInvalidKeyIndex(0).into());
+        }
+        let keys = keys.iter().map(|key| WalletPubKey {
+            inner: key.xkey,
+            source: key.origin.clone(),
+            // Multipath suffixes belong to the template, not KEY_INFO.
+            multipath: None,
+        });
         Ok(ledger_bitcoin_client::wallet::WalletPolicy::new(
             self.name.clone(),
             match self.version {
                 Version::V1 => VendorVersion::V1,
                 Version::V2 => VendorVersion::V2,
             },
-            template,
+            format!("{:#}", self.policy),
             keys,
         ))
     }

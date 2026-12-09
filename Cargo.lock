@@ -1759,8 +1759,9 @@ dependencies = [
 
 [[package]]
 name = "ledger_bitcoin_client"
-version = "0.7.0"
-source = "git+https://github.com/trevarj/app-bitcoin?rev=4cc5358bb896e6f1687bc58d06529b9a13801145#4cc5358bb896e6f1687bc58d06529b9a13801145"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5034367dd194606b5f993004da041657516dabbb85a478eabe99c81a3e83068b"
 dependencies = [
  "bitcoin",
  "miniscript 12.3.7",
