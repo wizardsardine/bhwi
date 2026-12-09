@@ -59,6 +59,7 @@ pub use bhwi::common::{MultisigAddressType, MultisigDisplayAddress};
 use bhwi::miniscript::descriptor::WalletPolicy;
 #[cfg(any(feature = "trezor", feature = "keepkey"))]
 pub use bhwi::passphrase::HostPassphrase;
+pub use bhwi::psbt::VersionedPsbt;
 use bhwi::{
     Interpreter,
     bitcoin::{

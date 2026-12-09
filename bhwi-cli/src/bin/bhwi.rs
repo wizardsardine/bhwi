@@ -3,6 +3,7 @@ use anyhow::Result;
 use bhwi::ledger::{LedgerWalletPolicy, Version};
 #[cfg(any(feature = "trezor", feature = "keepkey"))]
 use bhwi::passphrase::HostPassphrase;
+use bhwi::psbt::VersionedPsbt;
 use bhwi_async::{
     DeviceBackup, DeviceContext, HWIDeviceError, RestoreOptions, SetupOptions, WalletRegistration,
 };
@@ -33,7 +34,6 @@ use bitcoin::{
     Network,
     address::AddressType,
     bip32::{DerivationPath, Fingerprint},
-    psbt::Psbt,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use miniscript::descriptor::{DescriptorType, WalletPolicy};
@@ -692,12 +692,15 @@ async fn run() -> Result<()> {
             output,
         }) => {
             let psbt_text = std::fs::read_to_string(psbt)?;
-            let psbt = Psbt::from_str(psbt_text.trim())?;
+            let psbt = VersionedPsbt::from_str(psbt_text.trim())?;
             let hmac = hmac.as_deref().map(parse_hmac).transpose()?;
             if let Some(mut d) = select_device(&dev_man).await? {
                 let context = signing_context(d.device_type(), name, descriptor, hmac)?;
-                let signed = d.device().sign_tx(psbt, context).await?;
-                let signed = signed.to_string();
+                let signed = d
+                    .device()
+                    .sign_tx(psbt.as_psbt_v0().clone(), context)
+                    .await?;
+                let signed = psbt.restore_version(signed)?.to_string();
                 if let Some(output) = output {
                     std::fs::write(output, signed)?;
                 } else {

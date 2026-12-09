@@ -13,11 +13,11 @@ use bhwi_async::management::HostEntropy;
 use bhwi_async::management::keepkey_pin_context_from_positions;
 use bhwi_async::signing::message_signature;
 use bhwi_async::{
-    DeviceBackup, DeviceContext, DisplayAddress, RestoreOptions, SetupOptions, WalletRegistration,
+    DeviceBackup, DeviceContext, DisplayAddress, RestoreOptions, SetupOptions, VersionedPsbt,
+    WalletRegistration,
 };
 use bitcoin::Network;
 use bitcoin::base64::prelude::{BASE64_STANDARD, Engine as _};
-use bitcoin::psbt::Psbt;
 use miniscript::descriptor::WalletPolicy;
 
 #[cfg(feature = "keepkey")]
@@ -354,7 +354,7 @@ impl device::Server for DeviceServer {
         let request = params.get()?;
         let outcome = async {
             self.session.ensure_open()?;
-            let psbt = Psbt::from_str(request.get_psbt()?.to_str()?.trim())
+            let psbt = VersionedPsbt::from_str(request.get_psbt()?.to_str()?.trim())
                 .map_err(|err| Failure::new(ErrorCode::InvalidInput, err))?;
             let context = match request.get_policy()?.which()? {
                 signing_policy::Which::Auto(()) => None,

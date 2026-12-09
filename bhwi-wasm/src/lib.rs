@@ -25,7 +25,7 @@ use bhwi::passphrase::HostPassphrase;
 use bhwi::trezor::{
     HostPin, ManagementContext as TrezorManagementContext, TREZOR_DEVICE_ID, TREZOR_ONE_DEVICE_ID,
 };
-use bhwi::{coldcard::COLDCARD_DEVICE_ID, ledger::LEDGER_DEVICE_ID};
+use bhwi::{coldcard::COLDCARD_DEVICE_ID, ledger::LEDGER_DEVICE_ID, psbt::VersionedPsbt};
 use bhwi_async::{
     DeviceContext, DisplayAddress, HWI as AsyncHWI, Jade, KeepKey, Ledger, Specter, Trezor,
     WalletRegistration, bitbox::BitBox, coldcard::Coldcard,
@@ -840,7 +840,7 @@ impl Client {
         wallet_descriptor: Option<String>,
         wallet_hmac_hex: Option<String>,
     ) -> Result<String, JsValue> {
-        let psbt = Psbt::from_str(psbt.trim())
+        let psbt = VersionedPsbt::from_str(psbt.trim())
             .map_err(|e| JsValue::from_str(&format!("Invalid PSBT: {e}")))?;
         // Ledger signs registered policies with name+descriptor+hmac; BitBox re-supplies the
         // policy descriptor for multisig signing; Coldcard/Jade resolve everything on-device.
@@ -892,11 +892,15 @@ impl Client {
             _ => None,
         };
         match &mut self.device {
-            Some(d) => d
-                .as_mut()
-                .sign_tx(psbt, context)
-                .await
-                .map(|signed| signed.to_string()),
+            Some(d) => {
+                let signed = d
+                    .as_mut()
+                    .sign_tx(psbt.as_psbt_v0().clone(), context)
+                    .await?;
+                psbt.restore_version(signed)
+                    .map(|signed| signed.to_string())
+                    .map_err(|e| JsValue::from_str(&e.to_string()))
+            }
             None => Err(JsValue::from_str("Device not connected")),
         }
     }
