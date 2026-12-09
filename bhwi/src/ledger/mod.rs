@@ -556,32 +556,8 @@ where
                     .into());
                 }
 
-                let global_map = psbt::get_v2_global_pairs(psbt)
-                    .into_iter()
-                    .map(psbt::deserialize_pair)
-                    .collect::<Vec<_>>();
-                let input_maps = psbt
-                    .inputs
-                    .iter()
-                    .zip(&psbt.unsigned_tx.input)
-                    .map(|(input, txin)| {
-                        psbt::get_v2_input_pairs(input, txin)
-                            .into_iter()
-                            .map(psbt::deserialize_pair)
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>();
-                let output_maps = psbt
-                    .outputs
-                    .iter()
-                    .zip(&psbt.unsigned_tx.output)
-                    .map(|(output, txout)| {
-                        psbt::get_v2_output_pairs(output, txout)
-                            .into_iter()
-                            .map(psbt::deserialize_pair)
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>();
+                let (global_map, input_maps, output_maps) =
+                    psbt::v2_maps(psbt).map_err(|e| LedgerError::InvalidPsbt(e.to_string()))?;
 
                 let global_commitment = store::get_merkleized_map_commitment(&global_map);
                 let input_commitments = input_maps
