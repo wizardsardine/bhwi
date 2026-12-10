@@ -268,8 +268,9 @@ dependencies = [
  "hex",
  "itertools",
  "k256",
+ "ledger_bitcoin_client",
  "log",
- "miniscript",
+ "miniscript 13.2.0",
  "noise-protocol",
  "noise-rust-crypto",
  "prost",
@@ -329,7 +330,7 @@ dependencies = [
  "clap",
  "futures",
  "hex",
- "miniscript",
+ "miniscript 13.2.0",
  "rpassword",
  "serde",
  "serde_json",
@@ -402,7 +403,7 @@ dependencies = [
  "capnp",
  "capnp-rpc",
  "futures",
- "miniscript",
+ "miniscript 13.2.0",
  "prost",
  "tokio",
  "tokio-util",
@@ -418,7 +419,7 @@ dependencies = [
  "bhwi-async",
  "bhwi-async-transport",
  "bitcoin",
- "miniscript",
+ "miniscript 13.2.0",
  "reqwest",
  "serde_cbor",
  "tokio",
@@ -447,7 +448,7 @@ dependencies = [
  "bhwi-async",
  "bhwi-async-transport",
  "hex",
- "miniscript",
+ "miniscript 13.2.0",
  "reqwest",
  "serde",
  "serde_json",
@@ -462,7 +463,7 @@ dependencies = [
  "async-trait",
  "bhwi",
  "bhwi-async",
- "miniscript",
+ "miniscript 13.2.0",
  "tokio",
 ]
 
@@ -491,7 +492,7 @@ dependencies = [
  "chrono",
  "clap",
  "futures",
- "miniscript",
+ "miniscript 13.2.0",
  "tokio",
  "tokio-util",
 ]
@@ -1757,6 +1758,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ledger_bitcoin_client"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5034367dd194606b5f993004da041657516dabbb85a478eabe99c81a3e83068b"
+dependencies = [
+ "bitcoin",
+ "miniscript 12.3.7",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.182"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1824,6 +1835,16 @@ name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
+
+[[package]]
+name = "miniscript"
+version = "12.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8343cc1ef1408bd9bdbf69f7aef47017dfab7e6349ec26fddf62e0e9fb5a4cf"
+dependencies = [
+ "bech32",
+ "bitcoin",
+]
 
 [[package]]
 name = "miniscript"
