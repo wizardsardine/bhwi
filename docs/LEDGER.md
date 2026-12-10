@@ -5,6 +5,8 @@ by default).
 It uses `ledger_bitcoin_client` for transport-free protocol helpers. BHWI still
 drives the exchange and leaves device I/O to the caller. It independently checks
 policy addresses and returns a registration HMAC only after that check passes.
+Device info reports a network only when the `Bitcoin` or `Bitcoin Test` app
+is open. The Ledger dashboard does not report a Bitcoin network.
 
 ## Simulating Ledger Devices
 

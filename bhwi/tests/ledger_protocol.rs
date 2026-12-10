@@ -11,7 +11,7 @@ use bhwi::{
 };
 use bitcoin::{
     Amount, Network, PublicKey, ScriptBuf, Transaction, TxIn, TxOut, absolute,
-    bip32::DerivationPath,
+    bip32::{DerivationPath, Fingerprint, Xpub},
     hashes::{Hash, sha256},
     hex::DisplayHex,
     key::TapTweak,
@@ -33,12 +33,13 @@ impl TryFrom<NativeCommand> for LedgerCommand {
 }
 type Driver = LedgerInterpreter<NativeCommand, ApduCommand, LedgerResponse, LedgerError>;
 
-fn wallet() -> LedgerWalletPolicy {
-    LedgerWalletPolicy::new(
-        "single".into(),
-        Version::V2,
-        WalletPolicy::from_str(&format!("wpkh({A}/<0;1>/*)")).unwrap(),
-    )
+fn xpub() -> Xpub {
+    A.split_once(']').unwrap().1.parse().unwrap()
+}
+fn wallet(key: &str) -> LedgerWalletPolicy {
+    let mut policy = WalletPolicy::from_str("wpkh(@0/<0;1>/*)").unwrap();
+    policy.set_key_info(vec![key.parse().unwrap()]).unwrap();
+    LedgerWalletPolicy::new("single".into(), Version::V2, policy)
 }
 fn complex_descriptor() -> String {
     format!(
@@ -49,6 +50,11 @@ fn start(command: LedgerCommand) -> (Driver, ApduCommand) {
     let mut driver = Driver::default();
     let apdu = driver.start(NativeCommand(command)).unwrap();
     (driver, apdu)
+}
+fn register(policy: &LedgerWalletPolicy) -> (Driver, ApduCommand) {
+    start(LedgerCommand::RegisterWallet {
+        policy: policy.clone(),
+    })
 }
 fn reply(data: impl AsRef<[u8]>, status: u16) -> Vec<u8> {
     [data.as_ref(), &status.to_be_bytes()].concat()
@@ -79,7 +85,7 @@ fn psbt() -> Psbt {
 fn sign(psbt: Psbt) -> (Driver, ApduCommand) {
     start(LedgerCommand::SignPsbt {
         psbt,
-        policy: wallet(),
+        policy: wallet(A),
         hmac: None,
     })
 }
@@ -141,7 +147,7 @@ fn app_info_preserves_the_response_and_error_context() {
 
 #[test]
 fn address_reply_preserves_original_text() {
-    let policy = wallet();
+    let policy = wallet(A);
     let address = derive_address(&policy, true, 7).to_uppercase();
     let (mut driver, _) = start(address_request(policy, true, 7));
     driver.exchange(reply(&address, 0x9000)).unwrap();
@@ -163,9 +169,7 @@ fn repeated_keys_keep_their_wallet_ids_in_both_policy_versions() {
     ] {
         let policy =
             LedgerWalletPolicy::new("taproot-repeated".into(), version, descriptor.clone());
-        let (_, registration) = start(LedgerCommand::RegisterWallet {
-            policy: policy.clone(),
-        });
+        let (_, registration) = register(&policy);
         assert_eq!(hash(&registration.data[1..]).as_hex().to_string(), id);
         assert_eq!(policy.id().unwrap().as_hex().to_string(), id);
     }
@@ -173,7 +177,7 @@ fn repeated_keys_keep_their_wallet_ids_in_both_policy_versions() {
 
 #[test]
 fn delegated_unknown_root_preserves_the_bhwi_error() {
-    let (mut driver, _) = start(LedgerCommand::RegisterWallet { policy: wallet() });
+    let (mut driver, _) = register(&wallet(A));
     let request = [&[0x42][..], &[9; 64]].concat();
     assert!(matches!(
         delegated(&mut driver, &request),
@@ -205,7 +209,7 @@ fn psbt_proprietary_data_is_delegated_and_invalid_psbts_are_rejected() {
     assert!(matches!(
         Driver::default().start(NativeCommand(LedgerCommand::SignPsbt {
             psbt: original,
-            policy: wallet(),
+            policy: wallet(A),
             hmac: None
         })),
         Err(LedgerError::InvalidPsbt(context)) if context.starts_with("could not prepare PSBT:")
@@ -293,24 +297,35 @@ fn message_delegation_handles_a_missing_leaf() {
 }
 
 #[test]
-fn registration_parser_requires_exactly_64_bytes() {
+fn registration_parser_requires_exactly_64_bytes_and_redacts_payload() {
     for length in [63, 65] {
-        let (mut driver, _) = start(LedgerCommand::RegisterWallet { policy: wallet() });
-        let data = vec![1; length];
+        let (mut driver, _) = register(&wallet(A));
+        let data = vec![b'x'; length];
         assert!(matches!(
-            driver.exchange(reply(&data, 0x9000)),
-            Err(LedgerError::UnexpectedResult(bytes, context)) if bytes == data
+            driver.exchange(reply(data, 0x9000)),
+            Err(LedgerError::UnexpectedResult(bytes, context)) if bytes.is_empty()
                 && context.starts_with("register wallet:")
+                && context.contains(&format!("expected 64, got {length}"))
         ));
     }
 }
 
-fn path_address(change: bool, index: u32) -> (Driver, ApduCommand, LedgerWalletPolicy) {
+fn route_address(
+    by_path: bool,
+    change: bool,
+    index: u32,
+    xpub: Xpub,
+) -> (Driver, ApduCommand, LedgerWalletPolicy) {
+    if !by_path {
+        let origin = A.split_once(']').unwrap().0;
+        let policy = wallet(&format!("{origin}]{xpub}"));
+        let (driver, command) = start(address_request(policy.clone(), change, index));
+        return (driver, command, policy);
+    }
     let path: DerivationPath = format!("m/84'/1'/0'/{}/{index}", u8::from(change))
         .parse()
         .unwrap();
-    let xpub = bitcoin::bip32::Xpub::from_str(A.split(']').nth(1).unwrap()).unwrap();
-    let fingerprint = bitcoin::bip32::Fingerprint::from_str("0266a74a").unwrap();
+    let fingerprint: Fingerprint = "0266a74a".parse().unwrap();
     let policy = LedgerWalletPolicy::new(
         String::new(),
         Version::V2,
@@ -340,13 +355,7 @@ fn paranoid_address_checks_cover_both_routes_and_retained_indices() {
     for (change, index) in [(false, 0), (true, 7)] {
         for by_path in [false, true] {
             for mismatch in [false, true] {
-                let (mut driver, command, policy) = if by_path {
-                    path_address(change, index)
-                } else {
-                    let policy = wallet();
-                    let (driver, command) = start(address_request(policy.clone(), change, index));
-                    (driver, command, policy)
-                };
+                let (mut driver, command, policy) = route_address(by_path, change, index, xpub());
                 assert_eq!(
                     &command.data[65..],
                     &[u8::from(change), 0, 0, 0, index as u8]
@@ -375,14 +384,11 @@ fn paranoid_address_checks_cover_both_routes_and_retained_indices() {
     }
 }
 
-fn registration_followup() -> Driver {
-    let policy = wallet();
-    let (mut driver, _) = start(LedgerCommand::RegisterWallet {
-        policy: policy.clone(),
-    });
+fn registration_followup(mut driver: Driver, policy: &LedgerWalletPolicy) -> Driver {
+    let id = policy.id().unwrap();
     let hmac = [7; 32];
     let command = driver
-        .exchange(reply([&policy.id().unwrap()[..], &hmac].concat(), 0x9000))
+        .exchange(reply([&id[..], &hmac].concat(), 0x9000))
         .unwrap()
         .expect("registration must verify an address");
     assert_eq!(
@@ -390,7 +396,7 @@ fn registration_followup() -> Driver {
         (0xe1, 3, 0, 1)
     );
     assert_eq!(command.data[0], 0);
-    assert_eq!(&command.data[1..33], &policy.id().unwrap());
+    assert_eq!(&command.data[1..33], &id);
     assert_eq!(&command.data[33..65], &hmac);
     assert_eq!(&command.data[65..], &[0; 5]);
     driver
@@ -398,12 +404,12 @@ fn registration_followup() -> Driver {
 
 #[test]
 fn registration_is_not_finished_until_independent_verification() {
+    let policy = wallet(A);
     assert!(matches!(
-        registration_followup().end(),
+        registration_followup(register(&policy).0, &policy).end(),
         Err(LedgerError::NoErrorOrResult)
     ));
-    let mut driver = registration_followup();
-    let policy = wallet();
+    let mut driver = registration_followup(register(&policy).0, &policy);
     let wire = policy.serialize().unwrap();
     assert_eq!(&preimage(&mut driver, &wire).unwrap().data[2..], wire);
     driver
@@ -413,9 +419,32 @@ fn registration_is_not_finished_until_independent_verification() {
 }
 
 #[test]
+fn registration_address_verification_rejects_stale_wallet_key_preimage_chunks() {
+    let suffix = "/2147483647".repeat(12);
+    let path: DerivationPath = format!("m{suffix}").parse().unwrap();
+    let child = xpub()
+        .derive_pub(&bitcoin::secp256k1::Secp256k1::verification_only(), &path)
+        .unwrap();
+    let origin = A.split_once(']').unwrap().0;
+    let key = format!("{origin}{suffix}]{child}");
+    let preimage_bytes = format!("\0{key}");
+    let policy = wallet(&key);
+    let (mut driver, _) = register(&policy);
+    let first = preimage(&mut driver, preimage_bytes.as_bytes()).unwrap();
+    assert!(first.data.len() < preimage_bytes.len());
+
+    let mut driver = registration_followup(driver, &policy);
+    assert!(matches!(
+        delegated(&mut driver, &[0xa0]),
+        Err(LedgerError::Store(StoreError::UnexpectedQueue))
+    ));
+}
+
+#[test]
 fn registration_followup_fails_closed() {
+    let policy = wallet(A);
     let failures = [
-        (reply(derive_address(&wallet(), false, 1), 0x9000), 0),
+        (reply(derive_address(&policy, false, 1), 0x9000), 0),
         (reply(b"not an address", 0x9000), 0),
         (reply([], 0x6a80), 1),
         (reply([], 0x6985), 2),
@@ -423,7 +452,7 @@ fn registration_followup_fails_closed() {
         (vec![0x90], 4),
     ];
     for (response, category) in failures {
-        let mut driver = registration_followup();
+        let mut driver = registration_followup(register(&policy).0, &policy);
         let error = driver
             .exchange(response)
             .err()
@@ -442,7 +471,7 @@ fn registration_followup_fails_closed() {
         // A failed reply consumes the HMAC; a later success cannot release it.
         assert!(
             driver
-                .exchange(reply(derive_address(&wallet(), false, 0), 0x9000))
+                .exchange(reply(derive_address(&policy, false, 0), 0x9000))
                 .unwrap()
                 .is_none()
         );
@@ -459,19 +488,30 @@ fn address_routes_fail_closed() {
             reply([0xff], 0xe000),
             vec![0x90],
         ] {
-            let (mut driver, _, policy) = if by_path {
-                path_address(false, 0)
-            } else {
-                let policy = wallet();
-                let (driver, command) = start(address_request(policy.clone(), false, 0));
-                (driver, command, policy)
-            };
+            let (mut driver, _, policy) = route_address(by_path, false, 0, xpub());
             assert!(driver.exchange(response).is_err());
             driver
                 .exchange(reply(derive_address(&policy, false, 0), 0x9000))
                 .unwrap();
             assert!(driver.end().is_err());
         }
+    }
+}
+
+#[test]
+fn address_routes_reject_xpubs_that_overflow_depth_on_derivation() {
+    let expected = derive_address(&wallet(A), false, 0);
+    let key = Xpub {
+        depth: u8::MAX - 1,
+        ..xpub()
+    };
+    for by_path in [false, true] {
+        let (mut driver, _, _) = route_address(by_path, false, 0, key);
+        assert!(matches!(
+            driver.exchange(reply(&expected, 0x9000)),
+            Err(LedgerError::UnexpectedResult(_, context)) if context.contains("xpub depth")
+        ));
+        assert!(driver.end().is_err());
     }
 }
 
@@ -493,17 +533,7 @@ fn complex_taproot_verification_preserves_repeated_key_multipaths() {
         ));
     }
 
-    let mut registration = [7; 64];
-    registration[..32].copy_from_slice(&policy.id().unwrap());
-    let (mut driver, _) = start(LedgerCommand::RegisterWallet {
-        policy: policy.clone(),
-    });
-    assert!(
-        driver
-            .exchange(reply(registration, 0x9000))
-            .unwrap()
-            .is_some()
-    );
+    let mut driver = registration_followup(register(&policy).0, &policy);
     driver
         .exchange(reply(derive_address(&policy, false, 0), 0x9000))
         .unwrap();

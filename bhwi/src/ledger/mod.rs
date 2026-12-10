@@ -305,10 +305,12 @@ enum State {
         wallet: Option<VendorWalletPolicy>,
     },
     GetWalletAddress(GetWalletAddressStep),
-    ValidateRegistration {
-        hmac: [u8; 32],
-        policy: VendorWalletPolicy,
+    VerifyAddress {
         store: ClientCommandInterpreter,
+        policy: VendorWalletPolicy,
+        change: bool,
+        address_index: u32,
+        result: AddressResult,
     },
     Finished(LedgerResponse),
 }
@@ -323,12 +325,11 @@ enum GetWalletAddressStep {
         fingerprint: Fingerprint,
         display: bool,
     },
-    WalletAddress {
-        store: ClientCommandInterpreter,
-        policy: VendorWalletPolicy,
-        change: bool,
-        address_index: u32,
-    },
+}
+
+enum AddressResult {
+    Display,
+    WalletHmac([u8; 32]),
 }
 
 /// A sans-I/O Ledger interpreter answering application data requests from a delegated store.
@@ -354,6 +355,25 @@ fn from_vendor(command: ledger_bitcoin_client::apdu::APDUCommand) -> ApduCommand
         p2: command.p2,
         data: command.data,
     }
+}
+
+fn prepare_address(
+    policy: VendorWalletPolicy,
+    hmac: Option<&[u8; 32]>,
+    change: bool,
+    address_index: u32,
+    display: bool,
+    result: AddressResult,
+) -> (State, ApduCommand) {
+    let command = vendor_command::get_wallet_address(&policy, hmac, change, address_index, display);
+    let state = State::VerifyAddress {
+        store: ClientCommandInterpreter::for_wallet(&policy),
+        policy,
+        change,
+        address_index,
+        result,
+    };
+    (state, from_vendor(command))
 }
 
 fn prepared_request(
@@ -445,6 +465,12 @@ fn verify_address(
         Ok(address) => address,
         Err(_) => return Err(LedgerError::unexpected_result(data, context)),
     };
+    if policy.keys.iter().any(|key| key.inner.depth > u8::MAX - 2) {
+        return Err(LedgerError::unexpected_result(
+            data,
+            format!("{context}: wallet policy xpub depth exceeds 253"),
+        ));
+    }
     if let Err(error) = policy.check_address(change, address_index, &address) {
         return Err(LedgerError::unexpected_result(
             data,
@@ -500,20 +526,15 @@ where
                     display,
                 } => {
                     let policy = policy.to_vendor().map_err(LedgerError::from)?;
-                    let transmit = from_vendor(vendor_command::get_wallet_address(
-                        &policy,
+                    let (state, transmit) = prepare_address(
+                        policy,
                         hmac.as_ref(),
                         *change,
                         *address_index,
                         *display,
-                    ));
-                    let store = ClientCommandInterpreter::for_wallet(&policy);
-                    self.state = State::GetWalletAddress(GetWalletAddressStep::WalletAddress {
-                        store,
-                        policy,
-                        change: *change,
-                        address_index: *address_index,
-                    });
+                        AddressResult::Display,
+                    );
+                    self.state = state;
                     return Ok(Self::Transmit::from(transmit));
                 }
             },
@@ -556,7 +577,7 @@ where
                 let fingerprint = protocol::parse_master_fingerprint(&res.data).map_err(|_| {
                     LedgerError::unexpected_result(res.data, "display address: master fingerprint")
                 })?;
-                let children: Vec<_> = path.as_ref().to_vec();
+                let children = path.as_ref();
                 if children.len() < 5 {
                     return Err(LedgerError::UnsupportedDisplayAddress(
                         "Ledger requires a full 5-level derivation path (e.g. m/84'/0'/0'/0/0)"
@@ -591,7 +612,7 @@ where
                 let xpub = protocol::parse_extended_pubkey(&res.data).map_err(|_| {
                     LedgerError::unexpected_result(res.data, "display address: xpub")
                 })?;
-                let children: Vec<_> = path.as_ref().to_vec();
+                let children = path.as_ref();
                 let change =
                     children[3] == bitcoin::bip32::ChildNumber::from_normal_idx(1).unwrap();
                 let address_index = u32::from(children[4]);
@@ -599,88 +620,57 @@ where
                     singlesig_wallet_policy(&path, fingerprint, xpub).map_err(LedgerError::from)?;
                 let ledger_policy = LedgerWalletPolicy::new(String::new(), Version::V2, policy);
                 let policy = ledger_policy.to_vendor().map_err(LedgerError::from)?;
-                let store = ClientCommandInterpreter::for_wallet(&policy);
-                let cmd = Self::Transmit::from(from_vendor(vendor_command::get_wallet_address(
-                    &policy,
+                let (state, transmit) = prepare_address(
+                    policy,
                     None,
                     change,
                     address_index,
                     display,
-                )));
-                (
-                    State::GetWalletAddress(GetWalletAddressStep::WalletAddress {
-                        store,
-                        policy,
-                        change,
-                        address_index,
-                    }),
-                    Some(cmd),
-                )
+                    AddressResult::Display,
+                );
+                (state, Some(Self::Transmit::from(transmit)))
             }
-            State::GetWalletAddress(GetWalletAddressStep::WalletAddress {
+            State::VerifyAddress {
                 mut store,
                 policy,
                 change,
                 address_index,
-            }) => {
-                if is_cancel(res.status_word) {
-                    return Err(LedgerError::UserCancelled(res.status_word).into());
-                } else if res.status_word == StatusWord::InterruptedExecution {
-                    let cmd = Self::Transmit::from(continue_interrupted(&mut store, res.data)?);
-                    self.state = State::GetWalletAddress(GetWalletAddressStep::WalletAddress {
-                        store,
-                        policy,
-                        change,
-                        address_index,
-                    });
-                    return Ok(Some(cmd));
-                } else if res.status_word != StatusWord::OK {
-                    return Err(LedgerError::Status(res.status_word, "display address").into());
-                } else {
-                    let address = verify_address(
-                        &policy,
-                        change,
-                        address_index,
-                        res.data,
-                        "display address",
-                    )?;
-                    (State::Finished(LedgerResponse::Address(address)), None)
+                result,
+            } => match res.status_word {
+                status if is_cancel(status) => {
+                    return Err(LedgerError::UserCancelled(status).into());
                 }
-            }
-            State::ValidateRegistration {
-                hmac,
-                policy,
-                mut store,
-            } => {
-                if is_cancel(res.status_word) {
-                    return Err(LedgerError::UserCancelled(res.status_word).into());
-                }
-                if res.status_word == StatusWord::InterruptedExecution {
+                StatusWord::InterruptedExecution => {
                     let transmit =
                         Self::Transmit::from(continue_interrupted(&mut store, res.data)?);
-                    self.state = State::ValidateRegistration {
-                        hmac,
-                        policy,
-                        store,
-                    };
-                    return Ok(Some(transmit));
-                }
-                if res.status_word != StatusWord::OK {
-                    return Err(LedgerError::Status(
-                        res.status_word,
-                        "register wallet: address verification",
+                    (
+                        State::VerifyAddress {
+                            store,
+                            policy,
+                            change,
+                            address_index,
+                            result,
+                        },
+                        Some(transmit),
                     )
-                    .into());
                 }
-                verify_address(
-                    &policy,
-                    false,
-                    0,
-                    res.data,
-                    "register wallet: address verification",
-                )?;
-                (State::Finished(LedgerResponse::WalletHmac(hmac)), None)
-            }
+                status => {
+                    let context = match result {
+                        AddressResult::Display => "display address",
+                        AddressResult::WalletHmac(_) => "register wallet: address verification",
+                    };
+                    if status != StatusWord::OK {
+                        return Err(LedgerError::Status(status, context).into());
+                    }
+                    let address =
+                        verify_address(&policy, change, address_index, res.data, context)?;
+                    let response = match result {
+                        AddressResult::Display => LedgerResponse::Address(address),
+                        AddressResult::WalletHmac(hmac) => LedgerResponse::WalletHmac(hmac),
+                    };
+                    (State::Finished(response), None)
+                }
+            },
             State::Running {
                 mut store,
                 command,
@@ -818,29 +808,21 @@ where
                         let (_, hmac) =
                             protocol::parse_wallet_registration(&res.data).map_err(|error| {
                                 LedgerError::unexpected_result(
-                                    res.data,
+                                    Vec::new(),
                                     format!("register wallet: {error}"),
                                 )
                             })?;
                         let policy = wallet
                             .ok_or(LedgerError::MissingCommandInfo("register wallet policy"))?;
-                        let store = store.ok_or(LedgerError::Interrupted)?;
-                        let transmit =
-                            Self::Transmit::from(from_vendor(vendor_command::get_wallet_address(
-                                &policy,
-                                Some(&hmac),
-                                false,
-                                0,
-                                false,
-                            )));
-                        (
-                            State::ValidateRegistration {
-                                hmac,
-                                policy,
-                                store,
-                            },
-                            Some(transmit),
-                        )
+                        let (state, transmit) = prepare_address(
+                            policy,
+                            Some(&hmac),
+                            false,
+                            0,
+                            false,
+                            AddressResult::WalletHmac(hmac),
+                        );
+                        (state, Some(Self::Transmit::from(transmit)))
                     }
                     LedgerCommand::SignPsbt { mut psbt, .. } => match res.status_word {
                         status if is_cancel(status) => {
