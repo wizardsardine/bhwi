@@ -38,7 +38,8 @@ impl<T> Trezor<T> {
 
     /// Sets the normalized passphrase used when the session selects host entry.
     ///
-    /// `None` uses an empty host passphrase. The limit is 50 normalized UTF-8 bytes.
+    /// `None` uses an empty host passphrase. The interpreter queries the firmware's
+    /// normalized UTF-8 byte limit, falling back to 50 bytes when it is unreported.
     pub fn with_passphrase(mut self, passphrase: Option<HostPassphrase>) -> Self {
         self.passphrase = passphrase;
         self
