@@ -268,6 +268,10 @@ enum PublicKeyKind {
 enum State {
     New,
     AwaitFeatures,
+    AwaitPassphraseFeatures {
+        command: Vec<u8>,
+        resume: Box<State>,
+    },
     AwaitPublicKey(PublicKeyKind),
     AwaitAddress,
     AwaitMultisigAddress(Box<MultisigCtx>),
@@ -351,6 +355,7 @@ pub(crate) trait Profile {
     const DEFAULT_ON_DEVICE_PASSPHRASE: bool;
 
     const MAX_PASSPHRASE_BYTES: usize;
+    const QUERY_PASSPHRASE_LIMIT: bool = false;
     /// Failure codes a multisig `GetAddress` answers when the path's key is not a cosigner.
     const KEY_MISMATCH_FAILURES: &'static [i32];
 
@@ -365,8 +370,8 @@ pub(crate) trait Profile {
     fn sign_message(address_n: Vec<u32>, message: Vec<u8>, coin_name: String) -> Vec<u8>;
     fn passphrase_ack(on_device: bool, passphrase: &str) -> Vec<u8>;
 
-    fn passphrase_too_long(passphrase: &HostPassphrase) -> bool {
-        passphrase.byte_len() > Self::MAX_PASSPHRASE_BYTES
+    fn host_passphrase_limit(_payload: &[u8]) -> Result<usize, TrezorError> {
+        Ok(Self::MAX_PASSPHRASE_BYTES)
     }
     fn reset_device(features: &DeviceFeatures, context: SetupCtx) -> Result<Vec<u8>, TrezorError>;
     fn recovery_device(
@@ -401,15 +406,24 @@ pub(crate) trait Profile {
 
 struct TrezorProfile;
 
+// Decode only the field missing from the pinned generated bindings. The upstream
+// messages-management.proto defines Features.max_passphrase_len as tag 64, in
+// bytes, with a default of 50. Unknown fields remain forward-compatible.
+#[derive(prost::Message)]
+struct PassphraseFeatures {
+    #[prost(uint32, optional, tag = "64", default = "50")]
+    max_passphrase_len: Option<u32>,
+}
+
 impl Profile for TrezorProfile {
     const HOST_MANAGEMENT: bool = false;
     const CHARACTER_CIPHER: bool = false;
     const TOGGLE_PENDING_PIN: bool = false;
     const EXTERNAL_INPUTS: bool = false;
     const DEFAULT_ON_DEVICE_PASSPHRASE: bool = true;
-    // legacy/firmware/protect.h MAX_PASSPHRASE_LEN, and core checks
-    // len(passphrase.encode()) against the same 50.
+    // Compatibility default for firmware that omits Features.max_passphrase_len.
     const MAX_PASSPHRASE_BYTES: usize = 50;
+    const QUERY_PASSPHRASE_LIMIT: bool = true;
     const KEY_MISMATCH_FAILURES: &'static [i32] =
         &[pb::failure::FailureType::FailureDataError as i32];
 
@@ -420,6 +434,11 @@ impl Profile for TrezorProfile {
     fn decode_features(payload: &[u8]) -> Result<DeviceFeatures, TrezorError> {
         let features: mgmt::Features = api::decode(payload)?;
         Ok(trezor_device_features(features))
+    }
+
+    fn host_passphrase_limit(payload: &[u8]) -> Result<usize, TrezorError> {
+        let features: PassphraseFeatures = api::decode(payload)?;
+        Ok(features.max_passphrase_len() as usize)
     }
 
     fn get_public_key(
@@ -486,8 +505,9 @@ impl Profile for TrezorProfile {
 pub(crate) struct Engine<P> {
     state: State,
     network: Network,
-    passphrase: Option<crate::passphrase::HostPassphrase>,
+    passphrase: Option<HostPassphrase>,
     on_device_passphrase: bool,
+    max_passphrase_bytes: usize,
     _profile: PhantomData<P>,
 }
 
@@ -498,6 +518,7 @@ impl<P: Profile> Default for Engine<P> {
             network: Network::Bitcoin,
             passphrase: None,
             on_device_passphrase: P::DEFAULT_ON_DEVICE_PASSPHRASE,
+            max_passphrase_bytes: P::MAX_PASSPHRASE_BYTES,
             _profile: PhantomData,
         }
     }
@@ -509,10 +530,7 @@ impl<P: Profile> Engine<P> {
         self
     }
 
-    pub(crate) fn with_passphrase(
-        mut self,
-        passphrase: Option<crate::passphrase::HostPassphrase>,
-    ) -> Self {
+    pub(crate) fn with_passphrase(mut self, passphrase: Option<HostPassphrase>) -> Self {
         self.passphrase = passphrase;
         self
     }
@@ -530,6 +548,21 @@ impl<P: Profile> Engine<P> {
 
     pub(crate) fn start(&mut self, command: EngineCommand) -> Result<EngineTransmit, TrezorError> {
         P::validate_command(&command)?;
+        let query_passphrase_limit = P::QUERY_PASSPHRASE_LIMIT
+            && !self.on_device_passphrase
+            && self
+                .passphrase
+                .as_ref()
+                .is_some_and(|passphrase| !passphrase.as_str().is_empty())
+            && matches!(
+                &command,
+                EngineCommand::GetMasterFingerprint
+                    | EngineCommand::GetXpub { .. }
+                    | EngineCommand::GetAddress { .. }
+                    | EngineCommand::GetMultisigAddress(_)
+                    | EngineCommand::SignMessage { .. }
+                    | EngineCommand::SignTx(_)
+            );
         let coin = P::coin_name(self.network);
         let bytes = match command {
             EngineCommand::Initialize(network) => {
@@ -627,7 +660,16 @@ impl<P: Profile> Engine<P> {
                 P::get_public_key(Vec::new(), false, btc::InputScriptType::Spendaddress, coin)
             }
         };
-        Ok(EngineTransmit::Device(bytes))
+        if query_passphrase_limit {
+            let resume = Box::new(core::mem::replace(&mut self.state, State::New));
+            self.state = State::AwaitPassphraseFeatures {
+                command: bytes,
+                resume,
+            };
+            Ok(EngineTransmit::Device(api::get_features()))
+        } else {
+            Ok(EngineTransmit::Device(bytes))
+        }
     }
 
     pub(crate) fn exchange(
@@ -655,23 +697,6 @@ impl<P: Profile> Engine<P> {
         if matches!(self.state, State::AwaitLockedCancel) {
             return Err(TrezorError::Locked(P::locked_message()));
         }
-        if msg_type == MessageType::ButtonRequest as u16 {
-            return Ok(Some(EngineTransmit::Device(api::button_ack())));
-        }
-        if msg_type == MessageType::PassphraseRequest as u16 {
-            let on_device = self.on_device_passphrase && P::DEFAULT_ON_DEVICE_PASSPHRASE;
-            if !on_device && self.passphrase.as_ref().is_some_and(P::passphrase_too_long) {
-                self.state = State::AwaitPassphraseCancel;
-                return Ok(Some(EngineTransmit::Device(api::cancel())));
-            }
-            let passphrase = self
-                .passphrase
-                .as_ref()
-                .map_or("", crate::passphrase::HostPassphrase::as_str);
-            return Ok(Some(EngineTransmit::Device(P::passphrase_ack(
-                on_device, passphrase,
-            ))));
-        }
         if msg_type == MessageType::Failure as u16 && !matches!(self.state, State::AwaitPinResult) {
             let failure: pb::Failure = api::decode(&payload)?;
             let error = failure_error(failure);
@@ -696,6 +721,41 @@ impl<P: Profile> Engine<P> {
                 return Ok(Some(EngineTransmit::Device(bytes)));
             }
             return Err(error);
+        }
+        if matches!(self.state, State::AwaitPassphraseFeatures { .. }) {
+            // Fetch before the original command, rather than interrupting a
+            // firmware PassphraseRequest that is already waiting for its ACK.
+            expect_features::<P>(msg_type, &payload, "reading host passphrase limit")?;
+            self.max_passphrase_bytes = P::host_passphrase_limit(&payload)?;
+            let State::AwaitPassphraseFeatures { command, resume } =
+                core::mem::replace(&mut self.state, State::New)
+            else {
+                unreachable!("passphrase features state checked above")
+            };
+            self.state = *resume;
+            return Ok(Some(EngineTransmit::Device(command)));
+        }
+        if msg_type == MessageType::ButtonRequest as u16 {
+            return Ok(Some(EngineTransmit::Device(api::button_ack())));
+        }
+        if msg_type == MessageType::PassphraseRequest as u16 {
+            let on_device = self.on_device_passphrase && P::DEFAULT_ON_DEVICE_PASSPHRASE;
+            if !on_device
+                && self
+                    .passphrase
+                    .as_ref()
+                    .is_some_and(|passphrase| passphrase.byte_len() > self.max_passphrase_bytes)
+            {
+                self.state = State::AwaitPassphraseCancel;
+                return Ok(Some(EngineTransmit::Device(api::cancel())));
+            }
+            let passphrase = self
+                .passphrase
+                .as_ref()
+                .map_or("", crate::passphrase::HostPassphrase::as_str);
+            return Ok(Some(EngineTransmit::Device(P::passphrase_ack(
+                on_device, passphrase,
+            ))));
         }
         if msg_type == MessageType::PinMatrixRequest as u16 {
             let request: pb::PinMatrixRequest = api::decode(&payload)?;
@@ -945,6 +1005,9 @@ impl<P: Profile> Engine<P> {
                 }
             }
             State::AwaitPassphraseCancel => return Err(TrezorError::PassphraseTooLong),
+            State::AwaitPassphraseFeatures { .. } => {
+                unreachable!("passphrase features handled before command responses")
+            }
             State::AwaitLockedCancel => return Err(TrezorError::Locked(P::locked_message())),
             State::AwaitHostPin(_) | State::AwaitRecoveryCharacter(_) => {
                 unreachable!("host response states are handled before framing")
@@ -1033,11 +1096,10 @@ impl<C, T, R, E> TrezorInterpreter<C, T, R, E> {
     /// Sets the normalized host passphrase, or clears it with `None`.
     ///
     /// Host entry must be selected separately. When firmware requests host entry,
-    /// passphrases longer than 50 normalized UTF-8 bytes cancel the operation.
-    pub fn with_passphrase(
-        mut self,
-        passphrase: Option<crate::passphrase::HostPassphrase>,
-    ) -> Self {
+    /// The interpreter queries the firmware's normalized UTF-8 byte limit before
+    /// key and signing commands, falling back to 50 bytes when it is unreported.
+    /// Passphrases exceeding that limit cancel the operation.
+    pub fn with_passphrase(mut self, passphrase: Option<HostPassphrase>) -> Self {
         self.engine = self.engine.with_passphrase(passphrase);
         self
     }
@@ -3172,11 +3234,147 @@ mod tests {
     }
 
     fn passphrase_ack(interp: &mut Interp) -> Result<Option<Transmit>, Error> {
-        interp.start(Command::GetMasterFingerprint).unwrap();
+        let first = interp.start(Command::GetMasterFingerprint).unwrap();
+        let (msg_type, _) = decode_transmit::<mgmt::GetFeatures>(first);
+        if msg_type == MessageType::GetFeatures as u16 {
+            interp.exchange(framed(MessageType::Features, &mgmt::Features::default()))?;
+        }
         interp.exchange(framed(
             MessageType::PassphraseRequest,
             &pb::PassphraseRequest::default(),
         ))
+    }
+
+    // Encode the actual wire tag independently of the compatibility decoder.
+    fn passphrase_features(limit: Option<u32>) -> Vec<u8> {
+        let mut payload = mgmt::Features::default().encode_to_vec();
+        if let Some(limit) = limit {
+            payload.extend_from_slice(&[0x80, 0x04]); // field 64, varint
+            prost::encoding::encode_varint(u64::from(limit), &mut payload);
+        }
+        api::frame(MessageType::Features as u16, &payload)
+    }
+
+    #[test]
+    fn host_passphrase_uses_the_advertised_byte_limit() {
+        for (limit, passphrase, accepted) in [
+            (None, "x".repeat(50), true),
+            (None, "x".repeat(51), false),
+            (Some(128), "x".repeat(51), true),
+            (Some(128), "x".repeat(128), true),
+            (Some(128), "x".repeat(129), false),
+            (Some(128), "é".repeat(42), true),  // NFKD: 126 bytes
+            (Some(128), "é".repeat(43), false), // NFKD: 129 bytes
+            (Some(50), "x".repeat(51), false),
+            (Some(3), "x".repeat(3), true),
+            (Some(3), "x".repeat(4), false),
+            (Some(0), "x".into(), false),
+        ] {
+            let normalized = HostPassphrase::new(passphrase);
+            let expected = normalized.as_str().to_owned();
+            let mut interp = Interp::default()
+                .with_on_device_passphrase(false)
+                .with_passphrase(Some(normalized));
+            let first = interp.start(Command::GetMasterFingerprint).unwrap();
+            let (msg_type, _) = decode_transmit::<mgmt::GetFeatures>(first);
+            assert_eq!(msg_type, MessageType::GetFeatures as u16);
+            let command = interp
+                .exchange(passphrase_features(limit))
+                .unwrap()
+                .unwrap();
+            let (msg_type, _) = decode_transmit::<btc::GetPublicKey>(command);
+            assert_eq!(msg_type, MessageType::GetPublicKey as u16);
+            let transmit = interp
+                .exchange(framed(
+                    MessageType::PassphraseRequest,
+                    &pb::PassphraseRequest::default(),
+                ))
+                .unwrap()
+                .unwrap();
+            if accepted {
+                let (msg_type, ack) = decode_transmit::<pb::PassphraseAck>(transmit);
+                assert_eq!(msg_type, MessageType::PassphraseAck as u16);
+                assert_eq!(ack.on_device, Some(false));
+                assert_eq!(ack.passphrase.as_deref(), Some(expected.as_str()));
+                assert!(
+                    interp
+                        .exchange(framed(
+                            MessageType::PublicKey,
+                            &public_key(XPUB, Some(0x12345678)),
+                        ))
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(matches!(
+                    interp.end().unwrap(),
+                    Response::MasterFingerprint(_)
+                ));
+            } else {
+                let (msg_type, _) = decode_transmit::<mgmt::Cancel>(transmit);
+                assert_eq!(msg_type, MessageType::Cancel as u16);
+                assert!(matches!(interp.exchange(framed(
+                    MessageType::Failure,
+                    &pb::Failure { code: Some(pb::failure::FailureType::FailureActionCancelled as i32), message: None },
+                )), Err(e) if e.kind() == ErrorKind::InvalidInput));
+            }
+        }
+    }
+
+    #[test]
+    fn passphrase_features_must_arrive_before_the_host_secret_is_sent() {
+        let mut interp = Interp::default()
+            .with_on_device_passphrase(false)
+            .with_passphrase(Some(HostPassphrase::new("synthetic".into())));
+        interp.start(Command::GetMasterFingerprint).unwrap();
+        assert!(matches!(interp.exchange(framed(
+            MessageType::PassphraseRequest, &pb::PassphraseRequest::default(),
+        )), Err(e) if e.kind() == ErrorKind::UnexpectedResponse));
+    }
+
+    #[test]
+    fn malformed_passphrase_features_are_rejected() {
+        let mut interp = Interp::default()
+            .with_on_device_passphrase(false)
+            .with_passphrase(Some(HostPassphrase::new("synthetic".into())));
+        interp.start(Command::GetMasterFingerprint).unwrap();
+        let mut payload = mgmt::Features::default().encode_to_vec();
+        payload.extend_from_slice(&[0x80, 0x04, 0x80]); // truncated varint
+        assert!(
+            interp
+                .exchange(api::frame(MessageType::Features as u16, &payload))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn passphrase_feature_query_preserves_device_failures() {
+        let mut interp = Interp::default()
+            .with_on_device_passphrase(false)
+            .with_passphrase(Some(HostPassphrase::new("synthetic".into())));
+        interp.start(Command::GetMasterFingerprint).unwrap();
+        assert!(matches!(interp.exchange(framed(
+            MessageType::Failure,
+            &pb::Failure { code: Some(pb::failure::FailureType::FailureActionCancelled as i32), message: None },
+        )), Err(e) if e.kind() == ErrorKind::UserCancelled));
+    }
+
+    #[test]
+    fn on_device_passphrase_does_not_query_a_host_byte_limit() {
+        let mut interp =
+            Interp::default().with_passphrase(Some(HostPassphrase::new("x".repeat(129))));
+        let first = interp.start(Command::GetMasterFingerprint).unwrap();
+        let (msg_type, _) = decode_transmit::<btc::GetPublicKey>(first);
+        assert_eq!(msg_type, MessageType::GetPublicKey as u16);
+        let transmit = interp
+            .exchange(framed(
+                MessageType::PassphraseRequest,
+                &pb::PassphraseRequest::default(),
+            ))
+            .unwrap()
+            .unwrap();
+        let (_, ack) = decode_transmit::<pb::PassphraseAck>(transmit);
+        assert_eq!(ack.on_device, Some(true));
+        assert_eq!(ack.passphrase, None);
     }
 
     #[test]
@@ -3221,17 +3419,18 @@ mod tests {
     #[test]
     fn the_passphrase_limit_counts_bytes_not_characters() {
         let ascii = crate::passphrase::HostPassphrase::new("x".repeat(50));
-        assert!(!TrezorProfile::passphrase_too_long(&ascii));
+        assert!(ascii.byte_len() <= TrezorProfile::MAX_PASSPHRASE_BYTES);
         assert_eq!(ascii.byte_len(), 50);
 
         let accented = crate::passphrase::HostPassphrase::new("é".repeat(25));
         assert_eq!(accented.as_str().chars().count(), 50);
         assert_eq!(accented.byte_len(), 75);
-        assert!(TrezorProfile::passphrase_too_long(&accented));
+        assert!(accented.byte_len() > TrezorProfile::MAX_PASSPHRASE_BYTES);
 
-        assert!(TrezorProfile::passphrase_too_long(
-            &crate::passphrase::HostPassphrase::new("x".repeat(51))
-        ));
+        assert!(
+            crate::passphrase::HostPassphrase::new("x".repeat(51)).byte_len()
+                > TrezorProfile::MAX_PASSPHRASE_BYTES
+        );
     }
 
     #[test]
