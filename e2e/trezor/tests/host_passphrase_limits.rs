@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use bhwi::{bitcoin::Network, common::ErrorKind, passphrase::HostPassphrase};
-use bhwi_async::{HWI, Trezor, transport::trezor::TrezorTransport};
+use bhwi_async::{Error, HWI, Trezor, transport::trezor::TrezorTransport};
 use bhwi_async_transport::emulator::{DEFAULT_EMULATOR_ADDR, EmulatorClient};
 use bhwi_e2e_trezor::debuglink::{DEFAULT_DEBUGLINK_ADDR, DebugLink};
 
@@ -40,6 +40,9 @@ async fn host_passphrase_limit_and_cancellation() {
                 assert_eq!(result.unwrap().to_string(), expected_fingerprint);
             } else {
                 let err = result.expect_err("one extra normalized byte should be rejected");
+                let Error::Interpreter(err) = err else {
+                    panic!("expected an interpreter error, got {err:?}");
+                };
                 assert_eq!(err.kind(), ErrorKind::InvalidInput);
                 assert_eq!(err.message(), "Passphrase too long");
                 // Keep the same transport and session. The device must be ready
