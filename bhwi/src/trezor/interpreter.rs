@@ -548,6 +548,8 @@ impl<P: Profile> Engine<P> {
 
     pub(crate) fn start(&mut self, command: EngineCommand) -> Result<EngineTransmit, TrezorError> {
         P::validate_command(&command)?;
+        // SendPin resumes an outstanding Model One keypad request. Its first
+        // packet must be PinMatrixAck, so it cannot query Features here.
         let query_passphrase_limit = P::QUERY_PASSPHRASE_LIMIT
             && !self.on_device_passphrase
             && self
@@ -725,7 +727,12 @@ impl<P: Profile> Engine<P> {
         if matches!(self.state, State::AwaitPassphraseFeatures { .. }) {
             // Fetch before the original command, rather than interrupting a
             // firmware PassphraseRequest that is already waiting for its ACK.
-            expect_features::<P>(msg_type, &payload, "reading host passphrase limit")?;
+            if msg_type != MessageType::Features as u16 {
+                return Err(TrezorError::UnexpectedMessage(
+                    msg_type,
+                    "reading host passphrase limit",
+                ));
+            }
             self.max_passphrase_bytes = P::host_passphrase_limit(&payload)?;
             let State::AwaitPassphraseFeatures { command, resume } =
                 core::mem::replace(&mut self.state, State::New)
