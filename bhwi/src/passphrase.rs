@@ -5,8 +5,9 @@
 /// A BIP-39 passphrase normalized for host-side entry.
 ///
 /// The stored string uses NFKD normalization, is redacted in `Debug` output, and is
-/// zeroized on drop. Trezor and KeepKey host entry accept at most 50 normalized UTF-8
-/// bytes, not 50 characters; this type does not enforce that limit.
+/// zeroized on drop. Host-entry limits count normalized UTF-8 bytes, not
+/// characters. Trezor queries its firmware limit (defaulting to 50 bytes), while
+/// KeepKey accepts at most 50 bytes; this type does not enforce either limit.
 #[derive(Clone, Default, zeroize::Zeroize, zeroize_derive::ZeroizeOnDrop)]
 pub struct HostPassphrase(String);
 
