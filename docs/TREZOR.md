@@ -44,6 +44,19 @@ rm -f "${XDG_CACHE_HOME:-$HOME/.cache}/bhwi/trezor/profile-legacy/trezor.flash"
 image also resets the device to uninitialized, which is what the lifecycle tests
 below require.
 
+## Host passphrase limits
+
+For a nonempty host passphrase, the interpreter sends `GetFeatures` before key,
+address, and signing commands. It uses `Features.max_passphrase_len` (protobuf
+field 64), measured in NFKD-normalized UTF-8 bytes, and defaults to 50 bytes when
+older firmware omits the field. Firmware advertising 128 bytes therefore accepts
+longer host passphrases without raising the limit for older devices.
+
+This adds one device round trip per such command. It does not interrupt an
+outstanding `PassphraseRequest` or cache capabilities across independent
+interpreter instances. On-device entry and empty host passphrases do not need
+this additional query. KeepKey retains its 50-byte limit.
+
 ## CLI e2e
 
 The `bhwi` CLI reaches the emulator over UDP (`udp:127.0.0.1:21324`). Use the
