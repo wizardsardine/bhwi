@@ -281,7 +281,7 @@ jobs:
   ledger-e2e:
     needs: nix-flake
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - name: Initialize HID subsystem

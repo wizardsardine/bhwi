@@ -98,10 +98,13 @@ impl From<LedgerResponse> for Response {
     fn from(response: LedgerResponse) -> Self {
         match response {
             LedgerResponse::AppInfo(response) => {
-                let network = response.network();
+                let networks = match response.app_name.as_str() {
+                    "Bitcoin" | "Bitcoin Test" => vec![response.network()],
+                    _ => Vec::new(),
+                };
                 Self::Info(Info {
                     version: response.version,
-                    networks: vec![network],
+                    networks,
                     firmware: Some(response.app_name),
                     initialized: None,
                     label: None,
@@ -236,6 +239,27 @@ mod tests {
     use crate::common::LedgerInterpreter;
 
     const KEY: &str = "[f5acc2fd/84'/1'/0']tpubDCbK3Ysvk8HjcF6mPyrgMu3KgLiaaP19RjKpNezd8GrbAbNg6v5BtWLaCt8FNm6QkLseopKLf5MNYQFtochDTKHdfgG6iqJ8cqnLNAwtXuP";
+
+    #[test]
+    fn app_info_reports_networks_only_for_bitcoin_apps() {
+        for (app, networks) in [
+            ("BOLOS", vec![]),
+            ("Bitcoin", vec![Network::Bitcoin]),
+            ("Bitcoin Test", vec![Network::Testnet]),
+        ] {
+            let mut interpreter = LedgerInterpreter::default();
+            interpreter.start(Command::GetVersion).unwrap();
+            let mut reply = vec![1, app.len() as u8];
+            reply.extend_from_slice(app.as_bytes());
+            reply.extend_from_slice(b"\x031.0\x90\x00");
+            assert!(interpreter.exchange(reply).unwrap().is_none());
+            let Response::Info(info) = interpreter.end().unwrap() else {
+                panic!("expected Ledger app info");
+            };
+            assert_eq!(info.firmware.as_deref(), Some(app));
+            assert_eq!(info.networks, networks);
+        }
+    }
 
     #[test]
     fn path_display_maps_to_ledger_native_address() {
