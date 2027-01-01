@@ -145,6 +145,7 @@ impl Profile for KeepKeyProfile {
     const TOGGLE_PENDING_PIN: bool = true;
     const EXTERNAL_INPUTS: bool = true;
     const DEFAULT_ON_DEVICE_PASSPHRASE: bool = false;
+    const ACCOUNT_FINGERPRINT_PROBE: bool = false;
     // messages.options: PassphraseAck.passphrase max_size:51, one byte of
     // which is the NUL terminator.
     const MAX_PASSPHRASE_BYTES: usize = 50;
@@ -529,6 +530,43 @@ mod tests {
             Some(btc::InputScriptType::Spendaddress as i32)
         );
         assert_eq!(request.ignore_xpub_magic, None);
+    }
+
+    fn assert_root_public_key_request(transmit: Transmit, coin: &str) {
+        let (kind, payload) = device_frame(transmit);
+        assert_eq!(kind, api::MessageType::GetPublicKey as u16);
+        let request = btc::GetPublicKey::decode(payload.as_slice()).unwrap();
+        assert!(request.address_n.is_empty());
+        assert_eq!(request.coin_name.as_deref(), Some(coin));
+        assert_eq!(
+            request.script_type,
+            Some(btc::InputScriptType::Spendaddress as i32)
+        );
+        assert_eq!(request.show_display, Some(false));
+        assert_eq!(request.ignore_xpub_magic, None);
+    }
+
+    #[test]
+    fn legacy_master_fingerprint_uses_root_xpub_without_retry() {
+        let mut interp = Interp::default().with_network(Network::Regtest);
+        let request = interp.start(Command::GetMasterFingerprint).unwrap();
+        assert_root_public_key_request(request, "Testnet");
+
+        let root = bitcoin::bip32::Xpriv::new_master(Network::Regtest, &[19; 32]).unwrap();
+        let xpub = bitcoin::bip32::Xpub::from_priv(&bitcoin::secp256k1::Secp256k1::new(), &root);
+        let reply = btc::PublicKey {
+            xpub: xpub.to_string(),
+            ..Default::default()
+        };
+        assert!(
+            interp
+                .exchange(framed(api::MessageType::PublicKey, &reply))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            matches!(interp.end().unwrap(), Response::MasterFingerprint(fp) if fp == xpub.fingerprint())
+        );
     }
 
     #[test]
@@ -1272,32 +1310,12 @@ mod tests {
         );
 
         let mut interp = Interp::default();
-        assert_eq!(
-            device_frame(
-                interp
-                    .start(Command::SignTx(psbt, None))
-                    .expect("master key request")
-            )
-            .0,
-            api::MessageType::GetPublicKey as u16
-        );
+        let fingerprint_request = interp
+            .start(Command::SignTx(psbt, None))
+            .expect("master key request");
+        assert_root_public_key_request(fingerprint_request, "Bitcoin");
         let sign = interp
-            .exchange(framed(
-                api::MessageType::PublicKey,
-                &btc::PublicKey {
-                    node: pb::HdNodeType {
-                        depth: 0,
-                        fingerprint: 0,
-                        child_num: 0,
-                        chain_code: vec![0; 32],
-                        private_key: None,
-                        public_key: vec![0; 33],
-                    },
-                    xpub: String::new(),
-                    root_fingerprint: Some(0x0102_0304),
-                    descriptor: None,
-                },
-            ))
+            .exchange(master_public_key(0x0102_0304))
             .unwrap()
             .unwrap();
         assert_eq!(device_frame(sign).0, api::MessageType::SignTx as u16);

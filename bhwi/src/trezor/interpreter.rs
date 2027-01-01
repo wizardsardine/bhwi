@@ -260,15 +260,34 @@ pub struct TrezorDeviceInfo {
     pub passphrase_protection: bool,
 }
 
-enum PublicKeyKind {
-    Fingerprint,
-    Xpub,
+#[derive(Clone, Copy)]
+enum FingerprintSource {
+    Account,
+    Root,
+}
+
+impl FingerprintSource {
+    fn request<P: Profile>(self, network: Network, coin: String) -> Vec<u8> {
+        let (path, script_type) = match self {
+            Self::Account => (
+                vec![
+                    0x8000_0054,
+                    0x8000_0000 | u32::from(network != Network::Bitcoin),
+                    0x8000_0000,
+                ],
+                btc::InputScriptType::Spendwitness,
+            ),
+            Self::Root => (Vec::new(), btc::InputScriptType::Spendaddress),
+        };
+        P::get_public_key(path, false, script_type, coin)
+    }
 }
 
 enum State {
     New,
     AwaitFeatures,
-    AwaitPublicKey(PublicKeyKind),
+    AwaitFingerprint(FingerprintSource, Option<Box<Psbt>>),
+    AwaitXpub,
     AwaitAddress,
     AwaitMultisigAddress(Box<MultisigCtx>),
     AwaitMessageSignature,
@@ -287,7 +306,6 @@ enum State {
     AwaitSetupFeatures(Box<SetupCtx>),
     AwaitRestoreFeatures(Box<RestoreCtx>),
     AwaitEntropyRequest([u8; 32]),
-    AwaitSignKey(Box<Psbt>),
     AwaitTxRequest(Box<SignCtx>),
     Finished(TrezorResponse),
 }
@@ -349,6 +367,7 @@ pub(crate) trait Profile {
     const TOGGLE_PENDING_PIN: bool;
     const EXTERNAL_INPUTS: bool;
     const DEFAULT_ON_DEVICE_PASSPHRASE: bool;
+    const ACCOUNT_FINGERPRINT_PROBE: bool;
 
     const MAX_PASSPHRASE_BYTES: usize;
     /// Failure codes a multisig `GetAddress` answers when the path's key is not a cosigner.
@@ -407,6 +426,7 @@ impl Profile for TrezorProfile {
     const TOGGLE_PENDING_PIN: bool = false;
     const EXTERNAL_INPUTS: bool = false;
     const DEFAULT_ON_DEVICE_PASSPHRASE: bool = true;
+    const ACCOUNT_FINGERPRINT_PROBE: bool = true;
     // legacy/firmware/protect.h MAX_PASSPHRASE_LEN, and core checks
     // len(passphrase.encode()) against the same 50.
     const MAX_PASSPHRASE_BYTES: usize = 50;
@@ -528,6 +548,16 @@ impl<P: Profile> Engine<P> {
             .is_some_and(|passphrase| !passphrase.as_str().is_empty())
     }
 
+    fn start_fingerprint(&mut self, psbt: Option<Box<Psbt>>, coin: String) -> Vec<u8> {
+        let source = if P::ACCOUNT_FINGERPRINT_PROBE {
+            FingerprintSource::Account
+        } else {
+            FingerprintSource::Root
+        };
+        self.state = State::AwaitFingerprint(source, psbt);
+        source.request::<P>(self.network, coin)
+    }
+
     pub(crate) fn start(&mut self, command: EngineCommand) -> Result<EngineTransmit, TrezorError> {
         P::validate_command(&command)?;
         let coin = P::coin_name(self.network);
@@ -543,12 +573,9 @@ impl<P: Profile> Engine<P> {
                 self.state = State::AwaitFeatures;
                 api::get_features()
             }
-            EngineCommand::GetMasterFingerprint => {
-                self.state = State::AwaitPublicKey(PublicKeyKind::Fingerprint);
-                P::get_public_key(Vec::new(), false, btc::InputScriptType::Spendaddress, coin)
-            }
+            EngineCommand::GetMasterFingerprint => self.start_fingerprint(None, coin),
             EngineCommand::GetXpub { address_n, display } => {
-                self.state = State::AwaitPublicKey(PublicKeyKind::Xpub);
+                self.state = State::AwaitXpub;
                 P::get_public_key(address_n, display, btc::InputScriptType::Spendwitness, coin)
             }
             EngineCommand::GetAddress {
@@ -622,10 +649,7 @@ impl<P: Profile> Engine<P> {
                 }));
                 api::get_features()
             }
-            EngineCommand::SignTx(psbt) => {
-                self.state = State::AwaitSignKey(psbt);
-                P::get_public_key(Vec::new(), false, btc::InputScriptType::Spendaddress, coin)
-            }
+            EngineCommand::SignTx(psbt) => self.start_fingerprint(Some(psbt), coin),
         };
         Ok(EngineTransmit::Device(bytes))
     }
@@ -734,29 +758,18 @@ impl<P: Profile> Engine<P> {
                 let features = expect_features::<P>(msg_type, &payload, "reading features")?;
                 TrezorResponse::Info(device_info(features, self.network))
             }
-            State::AwaitPublicKey(kind) => {
+            State::AwaitXpub => {
                 let pubkey: btc::PublicKey = expect(
                     msg_type,
                     MessageType::PublicKey,
                     &payload,
                     "reading public key",
                 )?;
-                match kind {
-                    PublicKeyKind::Fingerprint => {
-                        let fingerprint = match pubkey.root_fingerprint {
-                            Some(fingerprint) => Fingerprint::from(fingerprint.to_be_bytes()),
-                            None => parse_xpub(&pubkey.xpub)?.fingerprint(),
-                        };
-                        TrezorResponse::MasterFingerprint(fingerprint)
-                    }
-                    PublicKeyKind::Xpub => {
-                        let xpub = parse_xpub(&pubkey.xpub)?;
-                        if xpub.network != NetworkKind::from(self.network) {
-                            return Err(TrezorError::NetworkMismatch);
-                        }
-                        TrezorResponse::Xpub(xpub)
-                    }
+                let xpub = parse_xpub(&pubkey.xpub)?;
+                if xpub.network != NetworkKind::from(self.network) {
+                    return Err(TrezorError::NetworkMismatch);
                 }
+                TrezorResponse::Xpub(xpub)
             }
             State::AwaitAddress => {
                 let address: btc::Address =
@@ -887,8 +900,9 @@ impl<P: Profile> Engine<P> {
                 )?;
                 TrezorResponse::DeviceAction(true)
             }
-            State::AwaitSignKey(_) => {
-                let State::AwaitSignKey(psbt) = core::mem::replace(&mut self.state, State::New)
+            State::AwaitFingerprint(..) => {
+                let State::AwaitFingerprint(source, psbt) =
+                    core::mem::replace(&mut self.state, State::New)
                 else {
                     unreachable!("state checked above")
                 };
@@ -896,11 +910,41 @@ impl<P: Profile> Engine<P> {
                     msg_type,
                     MessageType::PublicKey,
                     &payload,
-                    "reading master public key",
+                    "reading master fingerprint",
                 )?;
-                let master_fp = match pubkey.root_fingerprint {
-                    Some(fingerprint) => Fingerprint::from(fingerprint.to_be_bytes()),
-                    None => parse_xpub(&pubkey.xpub)?.fingerprint(),
+                let master_fp = match (pubkey.root_fingerprint, source) {
+                    (Some(fingerprint), _) => Fingerprint::from(fingerprint.to_be_bytes()),
+                    (None, FingerprintSource::Account) => {
+                        let valid_key =
+                            bitcoin::base58::decode_check(&pubkey.xpub).is_ok_and(|bytes| {
+                                bytes.len() == 78
+                                    && bitcoin::secp256k1::PublicKey::from_slice(&bytes[45..])
+                                        .is_ok()
+                            });
+                        if !valid_key {
+                            return Err(TrezorError::InvalidInput(
+                                "account public key response contains an invalid xpub".into(),
+                            ));
+                        }
+                        let root = FingerprintSource::Root;
+                        self.state = State::AwaitFingerprint(root, psbt);
+                        return Ok(Some(EngineTransmit::Device(
+                            root.request::<P>(self.network, P::coin_name(self.network)),
+                        )));
+                    }
+                    (None, FingerprintSource::Root) => {
+                        let xpub = parse_xpub(&pubkey.xpub)?;
+                        if xpub.depth != 0 {
+                            return Err(TrezorError::InvalidInput(
+                                "root public key response contains a non-root xpub".into(),
+                            ));
+                        }
+                        xpub.fingerprint()
+                    }
+                };
+                let Some(psbt) = psbt else {
+                    self.state = State::Finished(TrezorResponse::MasterFingerprint(master_fp));
+                    return Ok(None);
                 };
                 P::validate_psbt(&psbt, master_fp)?;
                 let tx = psbt.unsigned_tx.clone();
@@ -2412,35 +2456,267 @@ mod tests {
         }
     }
 
-    #[test]
-    fn get_master_fingerprint_reads_root_fingerprint() {
-        let mut interp = Interp::default();
-        let transmit = interp.start(Command::GetMasterFingerprint).unwrap();
+    const FINGERPRINT_NETWORKS: [(Network, &str, u32); 5] = [
+        (Network::Bitcoin, "Bitcoin", 0x8000_0000),
+        (Network::Testnet, "Testnet", 0x8000_0001),
+        (Network::Testnet4, "Testnet", 0x8000_0001),
+        (Network::Signet, "Testnet", 0x8000_0001),
+        (Network::Regtest, "Regtest", 0x8000_0001),
+    ];
+
+    fn assert_fingerprint_request(transmit: Transmit, coin: &str, path: &[u32]) {
         let (msg_type, msg): (u16, btc::GetPublicKey) = decode_transmit(transmit);
         assert_eq!(msg_type, MessageType::GetPublicKey as u16);
-        assert!(msg.address_n.is_empty());
+        assert_eq!(msg.address_n, path);
+        assert_eq!(msg.coin_name.as_deref(), Some(coin));
+        assert_eq!(msg.show_display, Some(false));
+        let script_type = if path.is_empty() {
+            btc::InputScriptType::Spendaddress
+        } else {
+            btc::InputScriptType::Spendwitness
+        };
+        assert_eq!(msg.script_type, Some(script_type as i32));
+        assert_eq!(msg.ignore_xpub_magic, Some(true));
+    }
 
-        let reply = framed(MessageType::PublicKey, &public_key(XPUB, Some(0x1a2b_3c4d)));
-        assert!(interp.exchange(reply).unwrap().is_none());
-        match interp.end().unwrap() {
-            Response::MasterFingerprint(fingerprint) => {
-                assert_eq!(fingerprint, Fingerprint::from([0x1a, 0x2b, 0x3c, 0x4d]))
+    fn root_xpub(network: Network) -> Xpub {
+        let root = bitcoin::bip32::Xpriv::new_master(network, &[17; 32]).unwrap();
+        Xpub::from_priv(&bitcoin::secp256k1::Secp256k1::new(), &root)
+    }
+
+    fn key_reply(xpub: &str, root_fingerprint: Option<u32>) -> Vec<u8> {
+        framed(MessageType::PublicKey, &public_key(xpub, root_fingerprint))
+    }
+
+    #[test]
+    fn get_master_fingerprint_reads_root_fingerprint_from_network_account() {
+        for (network, coin, coin_type) in FINGERPRINT_NETWORKS {
+            for value in [0u32, 0x1a2b_3c4d] {
+                let mut interp = Interp::default().with_network(network);
+                let transmit = interp.start(Command::GetMasterFingerprint).unwrap();
+                assert_fingerprint_request(transmit, coin, &[0x8000_0054, coin_type, 0x8000_0000]);
+                assert!(
+                    interp
+                        .exchange(key_reply("", Some(value)))
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(matches!(
+                    interp.end().unwrap(),
+                    Response::MasterFingerprint(fp) if fp == Fingerprint::from(value.to_be_bytes())
+                ));
             }
-            _ => panic!("expected master fingerprint response"),
         }
     }
 
     #[test]
-    fn get_master_fingerprint_falls_back_to_xpub() {
-        let mut interp = Interp::default();
-        interp.start(Command::GetMasterFingerprint).unwrap();
-        let reply = framed(MessageType::PublicKey, &public_key(XPUB, None));
-        assert!(interp.exchange(reply).unwrap().is_none());
-        let expected = Xpub::from_str(XPUB).unwrap().fingerprint();
-        match interp.end().unwrap() {
-            Response::MasterFingerprint(fingerprint) => assert_eq!(fingerprint, expected),
-            _ => panic!("expected master fingerprint response"),
+    fn get_master_fingerprint_falls_back_to_root_public_key() {
+        let root = root_xpub(Network::Regtest);
+        let mut account = Xpub::from_str(XPUB).unwrap().encode();
+        account[..4].copy_from_slice(&0x045f_1cf6_u32.to_be_bytes());
+        let vpub = bitcoin::base58::encode_check(&account);
+        for (account_key, advertised) in [(XPUB, None), (vpub.as_str(), Some(0))] {
+            let mut interp = Interp::default().with_network(Network::Regtest);
+            interp.start(Command::GetMasterFingerprint).unwrap();
+            let request = interp
+                .exchange(key_reply(account_key, None))
+                .unwrap()
+                .unwrap();
+            assert_fingerprint_request(request, "Regtest", &[]);
+
+            assert!(
+                interp
+                    .exchange(key_reply(&root.to_string(), advertised))
+                    .unwrap()
+                    .is_none()
+            );
+            let expected = if advertised.is_some() {
+                Fingerprint::from([0; 4])
+            } else {
+                root.fingerprint()
+            };
+            assert!(matches!(
+                interp.end().unwrap(),
+                Response::MasterFingerprint(fp) if fp == expected
+            ));
         }
+    }
+
+    fn fingerprint_sign_command(master_fp: Fingerprint, path: &DerivationPath) -> Command {
+        let tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
+            output: Vec::new(),
+        };
+        let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+        let key = test_key(0);
+        let script_pubkey =
+            bitcoin::ScriptBuf::new_p2wpkh(&bitcoin::PublicKey::new(key).wpubkey_hash().unwrap());
+        psbt.inputs[0].witness_utxo = Some(bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(50_000),
+            script_pubkey,
+        });
+        psbt.inputs[0]
+            .bip32_derivation
+            .insert(key, (master_fp, path.clone()));
+        Command::SignTx(psbt, None)
+    }
+
+    #[test]
+    fn signing_uses_master_fingerprint_from_account_or_legacy_root() {
+        for (network, coin, coin_type) in FINGERPRINT_NETWORKS {
+            let account = [0x8000_0054, coin_type, 0x8000_0000];
+            let path = DerivationPath::from(
+                account
+                    .into_iter()
+                    .chain([0, 7])
+                    .map(ChildNumber::from)
+                    .collect::<Vec<_>>(),
+            );
+            let root = root_xpub(network);
+            for (advertised, master_fp) in [
+                (Some(0), Fingerprint::from([0; 4])),
+                (None, root.fingerprint()),
+            ] {
+                let mut interp = Interp::default().with_network(network);
+                let request = interp
+                    .start(fingerprint_sign_command(master_fp, &path))
+                    .unwrap();
+                assert_fingerprint_request(request, coin, &account);
+                let mut request = interp
+                    .exchange(key_reply(XPUB, advertised))
+                    .unwrap()
+                    .unwrap();
+                if advertised.is_none() {
+                    assert_fingerprint_request(request, coin, &[]);
+                    request = interp
+                        .exchange(key_reply(&root.to_string(), None))
+                        .unwrap()
+                        .unwrap();
+                }
+
+                let (kind, sign): (u16, btc::SignTx) = decode_transmit(request);
+                assert_eq!(kind, MessageType::SignTx as u16);
+                assert_eq!(sign.inputs_count, 1);
+                assert_eq!(sign.coin_name.as_deref(), Some(coin));
+                let request = btc::TxRequest {
+                    request_type: Some(btc::tx_request::RequestType::Txinput as i32),
+                    ..Default::default()
+                };
+                let ack = interp
+                    .exchange(framed(MessageType::TxRequest, &request))
+                    .unwrap()
+                    .unwrap();
+                let (kind, ack): (u16, btc::TxAck) = decode_transmit(ack);
+                assert_eq!(kind, MessageType::TxAck as u16);
+                assert_eq!(ack.tx.unwrap().inputs[0].address_n, address_n(&path));
+            }
+        }
+    }
+
+    #[test]
+    fn fingerprint_commands_do_not_retry_refusals_or_malformed_replies() {
+        let cancelled = pb::failure::FailureType::FailureActionCancelled as i32;
+        let data_error = pb::failure::FailureType::FailureDataError as i32;
+        for sign in [false, true] {
+            for fallback in [false, true] {
+                let replies = [
+                    (
+                        framed(
+                            MessageType::Failure,
+                            &pb::Failure {
+                                code: Some(cancelled),
+                                message: None,
+                            },
+                        ),
+                        ErrorKind::UserCancelled,
+                    ),
+                    (
+                        framed(
+                            MessageType::Failure,
+                            &pb::Failure {
+                                code: Some(data_error),
+                                message: None,
+                            },
+                        ),
+                        ErrorKind::Other,
+                    ),
+                    (
+                        framed(MessageType::Success, &pb::Success::default()),
+                        ErrorKind::UnexpectedResponse,
+                    ),
+                    (
+                        api::frame(MessageType::PublicKey as u16, &[0x0a, 0x01]),
+                        ErrorKind::Serialization,
+                    ),
+                    (
+                        api::frame(MessageType::PublicKey as u16, &[]),
+                        ErrorKind::InvalidInput,
+                    ),
+                    (key_reply("not-an-xpub", None), ErrorKind::InvalidInput),
+                ];
+                for (reply, kind) in replies
+                    .into_iter()
+                    .chain(fallback.then(|| (key_reply(XPUB, None), ErrorKind::InvalidInput)))
+                {
+                    let mut interp = Interp::default();
+                    let command = if sign {
+                        fingerprint_sign_command(ours(), &"m/84'/0'/0'/0/7".parse().unwrap())
+                    } else {
+                        Command::GetMasterFingerprint
+                    };
+                    interp.start(command).unwrap();
+                    if fallback {
+                        let request = interp.exchange(key_reply(XPUB, None)).unwrap().unwrap();
+                        assert_fingerprint_request(request, "Bitcoin", &[]);
+                    }
+                    assert!(matches!(interp.exchange(reply), Err(e) if e.kind() == kind));
+                    assert!(interp.end().is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signing_fingerprint_fallback_keeps_pin_cancellation_and_resets() {
+        let mut interp = Interp::default();
+        interp
+            .start(fingerprint_sign_command(
+                ours(),
+                &"m/84'/0'/0'/0/7".parse().unwrap(),
+            ))
+            .unwrap();
+        let root = interp.exchange(key_reply(XPUB, None)).unwrap().unwrap();
+        assert_fingerprint_request(root, "Bitcoin", &[]);
+
+        let pin = framed(
+            MessageType::PinMatrixRequest,
+            &pb::PinMatrixRequest::default(),
+        );
+        let cancel = interp.exchange(pin).unwrap().unwrap();
+        assert_eq!(
+            decode_transmit::<mgmt::Cancel>(cancel).0,
+            MessageType::Cancel as u16
+        );
+        let failure = framed(
+            MessageType::Failure,
+            &pb::Failure {
+                code: Some(pb::failure::FailureType::FailureActionCancelled as i32),
+                message: None,
+            },
+        );
+        assert!(matches!(interp.exchange(failure), Err(e) if e.kind() == ErrorKind::Locked));
+
+        let request = interp.start(Command::GetMasterFingerprint).unwrap();
+        assert_fingerprint_request(request, "Bitcoin", &[0x8000_0054, 0x8000_0000, 0x8000_0000]);
+        assert!(
+            interp
+                .exchange(key_reply("", Some(0x0102_0304)))
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(interp.end().unwrap(), Response::MasterFingerprint(fp) if fp == ours()));
     }
 
     #[test]
