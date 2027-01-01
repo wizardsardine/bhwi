@@ -513,22 +513,27 @@ mod tests {
 
     #[test]
     fn non_mainnet_xpub_uses_testnet_spendaddress_without_trezor_field_six() {
-        let mut interp = Interp::default().with_network(Network::Regtest);
-        let transmit = interp
-            .start(Command::GetXpub {
-                path: "m/86'/1'/0'".parse().unwrap(),
-                display: false,
-            })
-            .unwrap();
-        let (kind, payload) = device_frame(transmit);
-        assert_eq!(kind, api::MessageType::GetPublicKey as u16);
-        let request = btc::GetPublicKey::decode(payload.as_slice()).unwrap();
-        assert_eq!(request.coin_name.as_deref(), Some("Testnet"));
-        assert_eq!(
-            request.script_type,
-            Some(btc::InputScriptType::Spendaddress as i32)
-        );
-        assert_eq!(request.ignore_xpub_magic, None);
+        for path in ["m/44'/1'/0'", "m/49'/1'/0'", "m/84'/1'/0'", "m/86'/1'/0'"] {
+            for display in [false, true] {
+                let transmit = Interp::default()
+                    .with_network(Network::Regtest)
+                    .start(Command::GetXpub {
+                        path: path.parse().unwrap(),
+                        display,
+                    })
+                    .unwrap();
+                let (kind, payload) = device_frame(transmit);
+                assert_eq!(kind, api::MessageType::GetPublicKey as u16);
+                let request = btc::GetPublicKey::decode(payload.as_slice()).unwrap();
+                assert_eq!(request.coin_name.as_deref(), Some("Testnet"));
+                assert_eq!(
+                    request.script_type,
+                    Some(btc::InputScriptType::Spendaddress as i32)
+                );
+                assert_eq!(request.show_display, Some(display));
+                assert_eq!(request.ignore_xpub_magic, None);
+            }
+        }
     }
 
     #[test]

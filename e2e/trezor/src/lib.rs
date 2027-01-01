@@ -383,6 +383,16 @@ mod tests {
         assert!(!signed.inputs[0].partial_sigs.is_empty());
     }
 
+    #[tokio::test]
+    async fn can_get_xpub_taproot() {
+        let mut dev = device().await;
+        let xpub = dev
+            .get_extended_pubkey("m/86'/1'/0'".parse().unwrap(), false)
+            .await
+            .expect("get Taproot account xpub");
+        assert_eq!(xpub, Xpub::from_str(XPUB_86).unwrap());
+    }
+
     fn taproot_psbt() -> Psbt {
         let secp = Secp256k1::verification_only();
         let account: DerivationPath = "m/86'/1'/0'".parse().unwrap();
