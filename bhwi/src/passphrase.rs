@@ -7,7 +7,7 @@
 /// The stored string uses NFKD normalization, is redacted in `Debug` output, and is
 /// zeroized on drop. Trezor and KeepKey host entry accept at most 50 normalized UTF-8
 /// bytes, not 50 characters; this type does not enforce that limit.
-#[derive(Clone, Default, zeroize::Zeroize, zeroize_derive::ZeroizeOnDrop)]
+#[derive(Clone, Default, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct HostPassphrase(String);
 
 impl HostPassphrase {
