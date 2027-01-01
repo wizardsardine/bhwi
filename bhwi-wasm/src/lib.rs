@@ -416,15 +416,10 @@ impl Client {
     /// Use [`unlock`](Self::unlock) to request the app for the desired network.
     #[wasm_bindgen]
     pub async fn connect_ledger(&mut self, on_close_cb: JsValue) -> Result<(), JsValue> {
-        let device = WebHidDevice::get_webhid_device(
-            Some("Ledger"),
-            LEDGER_DEVICE_ID.vid,
-            None,
-            None,
-            on_close_cb,
-        )
-        .await
-        .ok_or(JsValue::from_str("Failed to connect to ledger"))?;
+        let device =
+            WebHidDevice::get_webhid_device(None, LEDGER_DEVICE_ID.vid, None, None, on_close_cb)
+                .await
+                .ok_or(JsValue::from_str("Failed to connect to ledger"))?;
         self.device = Some(Device::Ledger(Ledger::new(LedgerTransportHID::new(device))));
         Ok(())
     }
