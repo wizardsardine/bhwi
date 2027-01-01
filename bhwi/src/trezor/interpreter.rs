@@ -268,6 +268,7 @@ enum PublicKeyKind {
 enum State {
     New,
     AwaitFeatures,
+    AwaitXpubFeatures { address_n: Vec<u32>, display: bool },
     AwaitPublicKey(PublicKeyKind),
     AwaitAddress,
     AwaitMultisigAddress(Box<MultisigCtx>),
@@ -324,6 +325,7 @@ struct SignCtx {
 }
 
 const MAX_SIGN_PASSES: usize = 15;
+const HARDENED: u32 = 1 << 31;
 
 pub(crate) enum EngineTransmit {
     Device(Vec<u8>),
@@ -356,6 +358,9 @@ pub(crate) trait Profile {
 
     fn coin_name(network: Network) -> String;
     fn decode_features(payload: &[u8]) -> Result<DeviceFeatures, TrezorError>;
+    fn xpub_script_type(_address_n: &[u32]) -> btc::InputScriptType {
+        btc::InputScriptType::Spendwitness
+    }
     fn get_public_key(
         address_n: Vec<u32>,
         show_display: bool,
@@ -420,6 +425,17 @@ impl Profile for TrezorProfile {
     fn decode_features(payload: &[u8]) -> Result<DeviceFeatures, TrezorError> {
         let features: mgmt::Features = api::decode(payload)?;
         Ok(trezor_device_features(features))
+    }
+
+    fn xpub_script_type(address_n: &[u32]) -> btc::InputScriptType {
+        match address_n {
+            [purpose, 0x8000_0000 | 0x8000_0001, account]
+                if *purpose >= HARDENED && *account >= HARDENED =>
+            {
+                script_type_from_purpose(*purpose - HARDENED)
+            }
+            _ => btc::InputScriptType::Spendwitness,
+        }
     }
 
     fn get_public_key(
@@ -530,7 +546,8 @@ impl<P: Profile> Engine<P> {
 
     pub(crate) fn start(&mut self, command: EngineCommand) -> Result<EngineTransmit, TrezorError> {
         P::validate_command(&command)?;
-        let coin = P::coin_name(self.network);
+        let network = self.network;
+        let coin = || P::coin_name(network);
         let bytes = match command {
             EngineCommand::Initialize(network) => {
                 if let Some(network) = network {
@@ -545,11 +562,22 @@ impl<P: Profile> Engine<P> {
             }
             EngineCommand::GetMasterFingerprint => {
                 self.state = State::AwaitPublicKey(PublicKeyKind::Fingerprint);
-                P::get_public_key(Vec::new(), false, btc::InputScriptType::Spendaddress, coin)
+                P::get_public_key(
+                    Vec::new(),
+                    false,
+                    btc::InputScriptType::Spendaddress,
+                    coin(),
+                )
             }
             EngineCommand::GetXpub { address_n, display } => {
-                self.state = State::AwaitPublicKey(PublicKeyKind::Xpub);
-                P::get_public_key(address_n, display, btc::InputScriptType::Spendwitness, coin)
+                let script_type = P::xpub_script_type(&address_n);
+                if script_type == btc::InputScriptType::Spendtaproot {
+                    self.state = State::AwaitXpubFeatures { address_n, display };
+                    api::get_features()
+                } else {
+                    self.state = State::AwaitPublicKey(PublicKeyKind::Xpub);
+                    P::get_public_key(address_n, display, script_type, coin())
+                }
             }
             EngineCommand::GetAddress {
                 address_n,
@@ -557,7 +585,7 @@ impl<P: Profile> Engine<P> {
                 script_type,
             } => {
                 self.state = State::AwaitAddress;
-                api::get_address(address_n, display, script_type, coin, None)
+                api::get_address(address_n, display, script_type, coin(), None)
             }
             EngineCommand::GetMultisigAddress(address) => {
                 let script_type = multisig_script_type(address.address_type);
@@ -566,7 +594,7 @@ impl<P: Profile> Engine<P> {
                     paths[0].clone(),
                     true,
                     script_type,
-                    coin,
+                    coin(),
                     Some(multisig.clone()),
                 );
                 self.state = State::AwaitMultisigAddress(Box::new(MultisigCtx {
@@ -579,7 +607,7 @@ impl<P: Profile> Engine<P> {
             }
             EngineCommand::SignMessage { address_n, message } => {
                 self.state = State::AwaitMessageSignature;
-                P::sign_message(address_n, message, coin)
+                P::sign_message(address_n, message, coin())
             }
             EngineCommand::Wipe => {
                 self.state = State::AwaitSuccess;
@@ -624,7 +652,12 @@ impl<P: Profile> Engine<P> {
             }
             EngineCommand::SignTx(psbt) => {
                 self.state = State::AwaitSignKey(psbt);
-                P::get_public_key(Vec::new(), false, btc::InputScriptType::Spendaddress, coin)
+                P::get_public_key(
+                    Vec::new(),
+                    false,
+                    btc::InputScriptType::Spendaddress,
+                    coin(),
+                )
             }
         };
         Ok(EngineTransmit::Device(bytes))
@@ -733,6 +766,39 @@ impl<P: Profile> Engine<P> {
             State::AwaitFeatures => {
                 let features = expect_features::<P>(msg_type, &payload, "reading features")?;
                 TrezorResponse::Info(device_info(features, self.network))
+            }
+            State::AwaitXpubFeatures { .. } => {
+                let features =
+                    expect_features::<P>(msg_type, &payload, "reading features for Taproot xpub")?;
+                if features.major_version == 0 {
+                    return Err(TrezorError::InvalidInput(
+                        "Taproot xpub features response is missing a valid firmware major version"
+                            .into(),
+                    ));
+                }
+                let version = (
+                    features.major_version,
+                    features.minor_version,
+                    features.patch_version,
+                );
+                let minimum_version = if features.major_version == 1 {
+                    (1, 10, 4)
+                } else {
+                    (2, 4, 3)
+                };
+                let script_type = if version >= minimum_version {
+                    btc::InputScriptType::Spendtaproot
+                } else {
+                    btc::InputScriptType::Spendwitness
+                };
+                let State::AwaitXpubFeatures { address_n, display } =
+                    core::mem::replace(&mut self.state, State::AwaitPublicKey(PublicKeyKind::Xpub))
+                else {
+                    unreachable!("state checked above")
+                };
+                let bytes =
+                    P::get_public_key(address_n, display, script_type, P::coin_name(self.network));
+                return Ok(Some(EngineTransmit::Device(bytes)));
             }
             State::AwaitPublicKey(kind) => {
                 let pubkey: btc::PublicKey = expect(
@@ -1983,19 +2049,20 @@ pub(crate) fn script_type(
         Some(AddressType::P2sh) => btc::InputScriptType::Spendp2shwitness,
         Some(AddressType::P2wpkh) => btc::InputScriptType::Spendwitness,
         Some(AddressType::P2tr) => btc::InputScriptType::Spendtaproot,
-        _ => script_type_from_purpose(path),
+        _ => path
+            .into_iter()
+            .next()
+            .map_or(btc::InputScriptType::Spendwitness, |child| {
+                script_type_from_purpose(u32::from(*child) & (HARDENED - 1))
+            }),
     }
 }
 
-fn script_type_from_purpose(path: &DerivationPath) -> btc::InputScriptType {
-    match path
-        .into_iter()
-        .next()
-        .map(|child| u32::from(*child) & 0x7fff_ffff)
-    {
-        Some(44) => btc::InputScriptType::Spendaddress,
-        Some(49) => btc::InputScriptType::Spendp2shwitness,
-        Some(86) => btc::InputScriptType::Spendtaproot,
+fn script_type_from_purpose(purpose: u32) -> btc::InputScriptType {
+    match purpose {
+        44 => btc::InputScriptType::Spendaddress,
+        49 => btc::InputScriptType::Spendp2shwitness,
+        86 => btc::InputScriptType::Spendtaproot,
         _ => btc::InputScriptType::Spendwitness,
     }
 }
@@ -2376,23 +2443,193 @@ mod tests {
     }
 
     #[test]
-    fn get_xpub_encodes_hardened_path() {
-        let mut interp = Interp::default();
-        let transmit = interp
+    fn get_xpub_labels_standard_accounts_without_negotiation() {
+        use btc::InputScriptType::{Spendaddress, Spendp2shwitness, Spendwitness};
+
+        for (purpose, expected) in [
+            (44, Spendaddress),
+            (49, Spendp2shwitness),
+            (84, Spendwitness),
+        ] {
+            for (coin, network, coin_name) in [
+                (0, Network::Bitcoin, "Bitcoin"),
+                (1, Network::Testnet, "Testnet"),
+            ] {
+                for display in [false, true] {
+                    let transmit = Interp::default()
+                        .with_network(network)
+                        .start(Command::GetXpub {
+                            path: format!("m/{purpose}'/{coin}'/3'").parse().unwrap(),
+                            display,
+                        })
+                        .unwrap();
+                    let (msg_type, msg) = decode_transmit::<btc::GetPublicKey>(transmit);
+                    assert_eq!(msg_type, MessageType::GetPublicKey as u16);
+                    assert_eq!(
+                        msg.address_n,
+                        [0x8000_0000 | purpose, 0x8000_0000 | coin, 0x8000_0003]
+                    );
+                    assert_eq!(msg.script_type, Some(expected as i32));
+                    assert_eq!(msg.coin_name.as_deref(), Some(coin_name));
+                    assert_eq!(msg.show_display, Some(display));
+                    assert_eq!(msg.ignore_xpub_magic, Some(true));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn get_xpub_retains_witness_for_nonstandard_paths() {
+        for path in [
+            "m",
+            "m/44'/0'",
+            "m/44/0'/0'",
+            "m/49'/0/0'",
+            "m/49'/0'/0",
+            "m/49'/2'/0'",
+            "m/45'/0'/0'",
+            "m/48'/0'/0'/2'",
+            "m/86'/1'/0'/0/0",
+        ] {
+            let tx = Interp::default()
+                .start(Command::GetXpub {
+                    path: path.parse().unwrap(),
+                    display: true,
+                })
+                .unwrap();
+            let (msg_type, msg) = decode_transmit::<btc::GetPublicKey>(tx);
+            assert_eq!(msg_type, MessageType::GetPublicKey as u16, "{path}");
+            assert_eq!(
+                msg.script_type,
+                Some(btc::InputScriptType::Spendwitness as i32),
+                "{path}"
+            );
+        }
+    }
+
+    fn start_taproot_xpub(interp: &mut Interp, display: bool) {
+        let tx = interp
             .start(Command::GetXpub {
-                path: "m/84'/0'/0'".parse().unwrap(),
-                display: false,
+                path: "m/86'/1'/3'".parse().unwrap(),
+                display,
             })
             .unwrap();
-        let (msg_type, msg): (u16, btc::GetPublicKey) = decode_transmit(transmit);
-        assert_eq!(msg_type, MessageType::GetPublicKey as u16);
-        assert_eq!(msg.address_n, vec![0x8000_0054, 0x8000_0000, 0x8000_0000]);
-        assert_eq!(
-            msg.script_type,
-            Some(btc::InputScriptType::Spendwitness as i32)
-        );
-        assert_eq!(msg.coin_name.as_deref(), Some("Bitcoin"));
-        assert_eq!(msg.ignore_xpub_magic, Some(true));
+        let (msg_type, _) = decode_transmit::<mgmt::GetFeatures>(tx);
+        assert_eq!(msg_type, MessageType::GetFeatures as u16);
+    }
+
+    fn xpub_features((major_version, minor_version, patch_version): (u32, u32, u32)) -> Vec<u8> {
+        framed(
+            MessageType::Features,
+            &mgmt::Features {
+                major_version,
+                minor_version,
+                patch_version,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn get_xpub_negotiates_taproot_at_firmware_cutoffs() {
+        use btc::InputScriptType::{Spendtaproot, Spendwitness};
+
+        let expected_xpub = Xpub {
+            network: NetworkKind::Test,
+            ..XPUB.parse().unwrap()
+        };
+        for (version, expected) in [
+            ((1, 10, 3), Spendwitness),
+            ((1, 10, 4), Spendtaproot),
+            ((1, 11, 0), Spendtaproot),
+            ((2, 4, 2), Spendwitness),
+            ((2, 4, 3), Spendtaproot),
+            ((2, 5, 0), Spendtaproot),
+        ] {
+            for display in [false, true] {
+                let mut interp = Interp::default().with_network(Network::Regtest);
+                start_taproot_xpub(&mut interp, display);
+                let tx = interp.exchange(xpub_features(version)).unwrap().unwrap();
+                let (msg_type, msg) = decode_transmit::<btc::GetPublicKey>(tx);
+                assert_eq!(msg_type, MessageType::GetPublicKey as u16);
+                assert_eq!(msg.address_n, [0x8000_0056, 0x8000_0001, 0x8000_0003]);
+                assert_eq!(msg.script_type, Some(expected as i32), "{version:?}");
+                assert_eq!(msg.coin_name.as_deref(), Some("Regtest"));
+                assert_eq!(msg.show_display, Some(display));
+                assert_eq!(msg.ignore_xpub_magic, Some(true));
+
+                let reply = framed(
+                    MessageType::PublicKey,
+                    &public_key(&expected_xpub.to_string(), None),
+                );
+                assert!(interp.exchange(reply).unwrap().is_none());
+                assert!(
+                    matches!(interp.end().unwrap(), Response::Xpub(xpub) if xpub == expected_xpub)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn get_xpub_requires_taproot_features_before_requesting_the_key() {
+        let mut interp = Interp::default();
+        start_taproot_xpub(&mut interp, false);
+        let reply = framed(MessageType::PublicKey, &public_key(XPUB, None));
+        assert!(matches!(
+            interp.exchange(reply),
+            Err(e) if e.kind() == ErrorKind::UnexpectedResponse
+                && e.message().contains("reading features for Taproot xpub")
+        ));
+    }
+
+    #[test]
+    fn get_xpub_rejects_missing_taproot_firmware_version() {
+        for reply in [
+            api::frame(MessageType::Features as u16, &[]),
+            xpub_features((0, 4, 3)),
+        ] {
+            let mut interp = Interp::default();
+            start_taproot_xpub(&mut interp, false);
+            assert!(matches!(
+                interp.exchange(reply),
+                Err(e) if e.kind() == ErrorKind::InvalidInput
+                    && e.message().contains("firmware major version")
+            ));
+            assert!(interp.end().is_err());
+        }
+    }
+
+    #[test]
+    fn get_xpub_does_not_retry_taproot_failure_or_cancellation() {
+        use pb::failure::FailureType::{FailureActionCancelled, FailureDataError};
+
+        for (code, kind) in [
+            (FailureDataError, ErrorKind::Other),
+            (FailureActionCancelled, ErrorKind::UserCancelled),
+        ] {
+            for sent_key_request in [false, true] {
+                let mut interp = Interp::default();
+                start_taproot_xpub(&mut interp, true);
+                if sent_key_request {
+                    let tx = interp.exchange(xpub_features((2, 4, 3))).unwrap().unwrap();
+                    assert_eq!(
+                        decode_transmit::<btc::GetPublicKey>(tx).0,
+                        MessageType::GetPublicKey as u16
+                    );
+                }
+                let failure = framed(
+                    MessageType::Failure,
+                    &pb::Failure {
+                        code: Some(code as i32),
+                        message: None,
+                    },
+                );
+                assert!(matches!(
+                    interp.exchange(failure),
+                    Err(e) if e.kind() == kind && e.device_code() == Some(DeviceCode::Trezor(code as i32))
+                ));
+            }
+        }
     }
 
     #[test]
