@@ -17,7 +17,7 @@ pub use error::TrezorError;
 /// Scrambled keypad positions, never the PIN digits themselves.
 ///
 /// Debug output is redacted and stored positions are zeroized on drop.
-#[derive(Clone, Default, zeroize::Zeroize, zeroize_derive::ZeroizeOnDrop)]
+#[derive(Clone, Default, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct HostPin(String);
 
 impl HostPin {

@@ -26,12 +26,10 @@ bitbox = [
     "dep:noise-rust-crypto",
     "dep:prost",
     "dep:semver",
-    "dep:zeroize_derive",
 ]
 trezor = [
     "dep:prost",
     "dep:unicode-normalization",
-    "dep:zeroize_derive",
 ]
 
 [dependencies]
@@ -57,12 +55,9 @@ hex = { workspace = true, optional = true }
 noise-protocol = { version = "=0.2.1", optional = true }
 noise-rust-crypto = { version = "=0.6.2", optional = true, default-features = false, features = ["use-x25519", "use-chacha20poly1305", "use-sha2"] }
 either = { version = "=1.15.0", optional = true }
-getrandom = { version = "=0.2.16", optional = true }
+getrandom = { version = "0.2.16", optional = true }
 itertools = { version = "=0.14.0", optional = true }
 prost = { version = "=0.13.5", optional = true }
 semver = { version = "=1.0.27", optional = true }
 unicode-normalization = { version = "=0.1.24", optional = true }
-# zeroize_derive feature needed for #[derive(zeroize::Zeroize)] in trezor code;
-# previously enabled only transitively via noise-rust-crypto (bitbox feature)
-zeroize = { version = "=1.8.1", features = ["zeroize_derive"] }
-zeroize_derive = { version = "=1.4.3", optional = true }
+zeroize = { version = "1.8.1", features = ["derive"] }
